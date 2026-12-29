@@ -3,6 +3,7 @@
 use crate::image::{self, Pixels};
 use crate::util::{hwnd, id};
 use crate::Post;
+use smooth_core::config::tray_key;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -32,7 +33,7 @@ pub struct Icon {
 }
 
 /// The target of a click. Two windows can use the same number, tooltip or pin.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct IconId {
     hwnd: isize,
     uid: u32,
@@ -68,12 +69,12 @@ fn pin_key(r: &Request, by_guid: bool) -> String {
     }
     let h = hwnd(r.hwnd);
     if let Some(path) = crate::util::process_path(crate::wins::pid(h)) {
-        return format!("app:{}:{}", crate::util::file_stem(&path).to_lowercase(), r.uid);
+        return tray_key(&format!("app:{}", crate::util::file_stem(&path).to_lowercase()), r.uid);
     }
     // A higher-integrity process may not allow a query for its executable.
     let mut name = [0u16; 256];
     let len = unsafe { GetClassNameW(h, &mut name) };
-    format!("class:{}:{}", String::from_utf16_lossy(&name[..len as usize]), r.uid)
+    tray_key(&format!("class:{}", String::from_utf16_lossy(&name[..len as usize])), r.uid)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -438,23 +439,30 @@ struct Owner {
 /// How often each window was asked for its icon. Most programs never had one, so there has to be an end to it. What is new
 /// since is asked like any other.
 #[derive(Default)]
-struct Asked(HashMap<(isize, u32), u8>);
-const TRIES: u8 = 5;
+struct Asked {
+    counts: HashMap<(isize, u32), u8>,
+    /// How many of the scheduled checks in `CALLS` have run.
+    calls: usize,
+}
+const TRIES: u8 = 8;
 impl Asked {
     /// May this one be asked once more?
     fn again(&mut self, w: isize, pid: u32) -> bool {
         if pid == 0 || pid == std::process::id() {
             return false;
         }
-        let n = self.0.entry((w, pid)).or_default();
-        let more = *n < TRIES;
+        // Leave one request for each startup timer. Reopening the panel several
+        // times must not exhaust the retries before a slow owner is ready.
+        let reserved = CALLS.len().saturating_sub(self.calls);
+        let n = self.counts.entry((w, pid)).or_default();
+        let more = usize::from(*n) + reserved < usize::from(TRIES);
         *n += more as u8;
         more
     }
     /// `windows` are all there are; the others are forgotten.
     fn missing(&mut self, windows: Vec<Owner>, icons: &[Icon], pending: &[Pending], pid: impl Fn(isize) -> u32) -> Vec<isize> {
         let there: HashSet<_> = windows.iter().map(|w| (w.window, w.pid)).collect();
-        self.0.retain(|key, _| there.contains(key));
+        self.counts.retain(|key, _| there.contains(key));
         // Leave a working program alone: it might remove and add its icon again. A message-only window
         // can have an independent icon. A registration without a picture still needs another chance.
         let known: HashSet<_> = icons.iter().filter(|i| i.image.is_some() || i.hidden).map(|i| i.hwnd).collect();
@@ -511,8 +519,6 @@ struct Host {
     restart: Restart,
     asked: Asked,
     behind: bool,
-    /// How many of `CALLS` are over.
-    calls: usize,
 }
 thread_local!(static HOST: RefCell<Option<Host>> = const { RefCell::new(None) });
 
@@ -587,6 +593,24 @@ fn sh_shared() -> Option<&'static ShShared> {
 
 fn appbar_needs_remarshal(cb_data: u32, msg: &AppBarMsg) -> bool {
     cb_data as usize == size_of::<AppBarMsg>() && msg.data.size as usize == size_of::<AppBarDataV2>() && msg.shared != 0 && msg.source_pid != 0
+}
+
+/// Explorer's taskbar is set to hide itself while ours is there, but it never comes back at the edge. Told that it waits
+/// there, Windows Terminal leaves a gap for it when maximised. Bars of other programs that hide are a different matter.
+unsafe fn answer_appbar(w: WPARAM, c: &COPYDATASTRUCT) -> LRESULT {
+    let answer = unsafe { forward_appbar(w, c) };
+    let about_hiding = !c.lpData.is_null() && c.cbData as usize == size_of::<AppBarMsg>() && {
+        let msg = unsafe { std::ptr::read_unaligned(c.lpData as *const AppBarMsg) };
+        matches!(msg.message, ABM_GETAUTOHIDEBAR | ABM_GETAUTOHIDEBAREX)
+    };
+    if about_hiding && answer.0 != 0 && crate::taskbar::hidden() && names(answer, &crate::taskbar::explorer_bars()) {
+        return LRESULT(0);
+    }
+    answer
+}
+/// Is a window among these? Only the lower half of a handle counts, and an answer may bring no more along.
+fn names(answer: LRESULT, bars: &[HWND]) -> bool {
+    bars.iter().any(|b| id(*b) as u32 == answer.0 as u32)
 }
 
 /// `SHAppBarMessage` allocates its shared `APPBARDATA` block for whichever process owns the
@@ -748,6 +772,8 @@ const RAISE: usize = 1;
 const CALL: usize = 2;
 /// Not every program hears the first call, above all while Windows is still starting. Seconds between the ones after it.
 const CALLS: [u32; 3] = [3, 12, 40];
+/// Somebody looks at the icons, and one may be missing.
+const LOOK: usize = 3;
 
 fn next_call(h: HWND, done: usize) {
     unsafe {
@@ -801,7 +827,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     }
                 }
                 if c.dwData != 1 || c.lpData.is_null() {
-                    return if c.dwData == 0 { forward_appbar(w, c) } else { forward(m, w, l) };
+                    return if c.dwData == 0 { answer_appbar(w, c) } else { forward(m, w, l) };
                 }
                 let bar = explorer();
                 let through = bar.and_then(|h| pass(h, m, w, l));
@@ -838,7 +864,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 call(ask);
                 ok
             }
-            WM_TIMER if w.0 == CALL => {
+            WM_TIMER if w.0 == CALL || w.0 == LOOK => {
                 // Do not spend a retry when Explorer would get the answer.
                 if FindWindowW(w!("Shell_TrayWnd"), None).ok() != Some(h) {
                     let _ = KillTimer(Some(h), CALL);
@@ -848,8 +874,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let windows = owners(true);
                 let ask = HOST.with_borrow_mut(|host| {
                     let host = host.as_mut()?;
-                    host.calls += 1;
-                    next_call(h, host.calls);
+                    // Opening the panel checks for missing icons without advancing the startup timers.
+                    if w.0 == CALL {
+                        host.asked.calls += 1;
+                        next_call(h, host.asked.calls);
+                    }
                     Some(host.asked.missing(windows, &host.icons, &host.missed.pending, window_pid))
                 });
                 call(ask.unwrap_or_default());
@@ -883,12 +912,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     let restart = bar != host.restart.bar;
                     if restart {
                         host.asked = Asked::default();
-                        host.calls = 0;
                     }
                     host.missed.on_bar(bar);
                     host.missed.pending.retain(|p| crate::wins::exists(p.icon.hwnd));
                     if front && (host.behind || restart && bar != 0) {
-                        next_call(h, host.calls);
+                        next_call(h, host.asked.calls);
                     }
                     ask = host.restart.tick(bar, front, &host.icons, window_pid);
                     if let Some(windows) = windows {
@@ -976,17 +1004,7 @@ fn launch(post: Post<Event>) {
         let Ok(hi) = GetModuleHandleW(None) else { return };
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
         RegisterClassW(&wc);
-        HOST.set(Some(Host {
-            icons: vec![],
-            missed: Missed::default(),
-            badges: Badges::new(),
-            progress: HashMap::new(),
-            post,
-            restart: Restart::default(),
-            asked: Asked::default(),
-            behind: false,
-            calls: 0,
-        }));
+        HOST.set(Some(Host { icons: vec![], missed: Missed::default(), badges: Badges::new(), progress: HashMap::new(), post, restart: Restart::default(), asked: Asked::default(), behind: false }));
         let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else {
             let _ = UnregisterClassW(w!("Shell_TrayWnd"), Some(hi.into()));
             return;
@@ -1055,6 +1073,12 @@ fn launch(post: Post<Event>) {
         let _ = UnregisterClassW(&class, Some(hi.into()));
         let _ = UnregisterClassW(w!("Shell_TrayWnd"), Some(hi.into()));
     });
+}
+/// Ask the programs without an icon once more, as long as they were not asked too often already.
+pub fn ask_again() {
+    if let Session::Running(h) = *SESSION.lock().unwrap() {
+        let _ = unsafe { PostMessageW(Some(hwnd(h)), WM_TIMER, WPARAM(LOOK), LPARAM(0)) };
+    }
 }
 pub fn stop() {
     let mut session = SESSION.lock().unwrap();
@@ -1532,8 +1556,23 @@ mod tests {
         assert!(asked.missing(vec![first, second], &icons, &[], |_| 7).is_empty());
     }
     #[test]
-    fn nobody_is_asked_for_an_icon_forever() {
+    fn opening_the_panel_leaves_a_retry_for_each_startup_timer() {
         let mut asked = Asked::default();
+        let owner = std::process::id() + 1;
+        let mut count = 0;
+        while asked.again(1, owner) {
+            count += 1;
+        }
+        assert_eq!(count + CALLS.len(), usize::from(TRIES));
+        for _ in CALLS {
+            asked.calls += 1;
+            assert!(asked.again(1, owner));
+            assert!(!asked.again(1, owner));
+        }
+    }
+    #[test]
+    fn nobody_is_asked_for_an_icon_forever() {
+        let mut asked = Asked { calls: CALLS.len(), ..Default::default() };
         let owner = |h| h as u32 + 1_000_000;
         let window = |window| Owner { window, pid: owner(window), message_only: false };
         for _ in 0..TRIES {
@@ -1656,6 +1695,14 @@ mod tests {
         assert_eq!(parse(&[]), None);
         assert_eq!(parse(&[1; 40]), None);
         assert!(parse(&wire(ADD, 1, 0, "a")[..40]).is_some_and(|r| r.tip.is_empty()));
+    }
+    #[test]
+    fn only_the_hidden_taskbar_is_no_bar_that_waits() {
+        let bars = [hwnd(0x1_04D2), hwnd(-0x7FFF_FF00)];
+        assert!(names(LRESULT(0x1_04D2), &bars));
+        assert!(names(LRESULT(0x8000_0100), &bars), "without the sign");
+        assert!(!names(LRESULT(0x1_04D3), &bars), "the bar of another program");
+        assert!(!names(LRESULT(0x1_04D2), &[]));
     }
     #[test]
     fn appbar_wire_layout_matches_windows() {

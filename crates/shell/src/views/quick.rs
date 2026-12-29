@@ -3,8 +3,9 @@ use super::bar::{battery_color, battery_glyph, device_color, device_glyph, net_g
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::config::{Theme, Tile};
-use smooth_core::i18n::tr;
+use smooth_core::i18n::{pair, tr};
 use smooth_core::{rect, Rect};
+use smooth_platform::drives::Drive;
 use smooth_platform::net::{Bluetooth, Wifi};
 use smooth_platform::power::Mode;
 use smooth_platform::vpn;
@@ -86,6 +87,10 @@ fn icons_behind_the_arrow_take_no_more_room_than_they_need() {
 }
 /// A floating panel leaves the bar in sight. A growing one starts at the edge of the island.
 fn room(st: &State, ctx: Ctx) -> (f32, f32) {
+    if st.cfg.bar.edge.upright() {
+        // Pick the number of columns before the popover takes the bar's width away.
+        return (crate::layout::popover_room(st, ctx).0, crate::layout::room(st, ctx).max(1.0));
+    }
     let distance = st.cfg.bar.distance;
     let height = crate::layout::room(st, ctx).min(ctx.h - distance - 8.0 - (super::bar::PILL_H - super::bar::H) / 2.0);
     ((ctx.w - 2.0 * distance.max(8.0)).max(1.0), height.max(1.0))
@@ -185,6 +190,7 @@ pub fn tile(t: Tile) -> (char, &'static str) {
         Tile::BatterySaver => (g::LEAF, tr("Battery saver")),
         Tile::Microphones => (g::MIC_OFF, tr("Mute microphones")),
         Tile::Cast => (g::CAST, tr("Cast")),
+        Tile::Project => (g::SCREEN, tr("Project")),
         Tile::Accessibility => (g::ACCESS, tr("Accessibility")),
     }
 }
@@ -201,6 +207,7 @@ fn page(t: Tile) -> Act {
         Tile::Airplane => "ms-settings:network-airplanemode",
         Tile::Hotspot => smooth_platform::hotspot::PAGE,
         Tile::BatterySaver => "ms-settings:batterysaver",
+        Tile::Project => "ms-settings:display",
         Tile::Accessibility => "ms-settings:easeofaccess",
         _ => return Act::Open(What::Settings(Page::Quick)),
     };
@@ -214,8 +221,7 @@ pub fn useful(st: &State, t: Tile) -> bool {
 fn tiles(st: &State, wide: bool) -> impl Iterator<Item = Tile> + '_ {
     st.cfg.quick.tiles.iter().copied().filter(move |t| t.wide() == wide && useful(st, *t))
 }
-const WIDE: (usize, f32) = (2, 62.0);
-const SMALL: (usize, f32) = (4, 66.0);
+const SMALL_H: f32 = 66.0;
 /// What so many tiles take up, with the gap below them.
 fn tiles_height(n: usize, (cols, h): (usize, f32)) -> f32 {
     match n.div_ceil(cols) {
@@ -223,20 +229,31 @@ fn tiles_height(n: usize, (cols, h): (usize, f32)) -> f32 {
         rows => rows as f32 * (h + 8.0) + 4.0,
     }
 }
-fn small_height(st: &State) -> f32 {
-    let h = tiles_height(tiles(st, false).count(), SMALL);
+fn small_height(st: &State, grid: (usize, f32)) -> f32 {
+    let h = tiles_height(tiles(st, false).count(), grid);
     // The mixer takes their place, and has to fit into it.
     if st.mixer {
-        h.max(tiles_height(8, SMALL))
+        h.max(tiles_height(8, grid))
     } else {
         h
     }
 }
 
-/// The panel has one scrolling area. Keep the tray and volume in place when
+/// The drives that can be pulled out. With more of them there would be no room for the rest.
+fn drives(st: &State) -> &[Drive] {
+    let n = if st.cfg.quick.drives { st.drives.len().min(4) } else { 0 };
+    &st.drives[..n]
+}
+fn drives_height(st: &State) -> f32 {
+    drives(st).len() as f32 * 54.0
+}
+
+/// The panel has one scrolling area. Keep drives and tray icons in place when
 /// possible, then scroll the controls, and finally the tray as well.
 struct Main {
     size: (f32, f32),
+    wide: (usize, f32),
+    small: (usize, f32),
     cols: usize,
     tray: f32,
     controls: f32,
@@ -247,21 +264,28 @@ impl Main {
     fn new(st: &State, ctx: Ctx) -> Self {
         let (width, height) = room(st, ctx);
         let w = W.min(width);
-        let cols = columns(w - PAD * 2.0, TRAY_COLS);
+        let inner = w - PAD * 2.0;
+        // Leave room for labels beside a vertical bar. A wide tile needs two
+        // small tiles' worth of space, including their 8-pixel gap.
+        let across = (((inner + 8.0) / 84.0) as usize).clamp(1, 4);
+        let wide = ((across / 2).max(1), 62.0);
+        let small = (across, SMALL_H);
+        let cols = columns(inner, TRAY_COLS);
         let n = if st.cfg.bar.tray_arrow { 0 } else { st.visible_tray().count() };
-        let tray = match n.div_ceil(cols) {
-            0 => 0.0,
-            rows => 28.0 + rows as f32 * CELL + 8.0,
-        };
+        let tray = drives_height(st)
+            + match n.div_ceil(cols) {
+                0 => 0.0,
+                rows => 28.0 + rows as f32 * CELL + 8.0,
+            };
         let sliders = if brightness(st, ctx).is_some() { 2.0 } else { 1.0 };
-        let top = tiles_height(tiles(st, true).count(), WIDE) + sliders * 48.0;
-        let small = small_height(st);
-        let h = (PAD * 2.0 + top + small + tray + FOOT).min(height);
+        let top = tiles_height(tiles(st, true).count(), wide) + sliders * 48.0;
+        let below = small_height(st, small);
+        let h = (PAD * 2.0 + top + below + tray + FOOT).min(height);
         let left = h - PAD * 2.0 - FOOT - tray;
-        let scroll_controls = left < top + if st.mixer { 96.0 } else { small.min(SMALL.1) };
+        let scroll_controls = left < top + if st.mixer { 96.0 } else { below.min(SMALL_H) };
         let scroll_tray = scroll_controls && left < 96.0;
-        let controls = top + if st.mixer { 28.0 + session_height(st) + 12.0 } else { small };
-        Self { size: (w, h), cols, tray, controls, scroll_controls, scroll_tray }
+        let controls = top + if st.mixer { 28.0 + session_height(st) + 12.0 } else { below };
+        Self { size: (w, h), wide, small, cols, tray, controls, scroll_controls, scroll_tray }
     }
 }
 
@@ -341,7 +365,7 @@ fn wide(ui: &mut Ui, r: Rect, t: Tile, glyph: char, title: &str, sub: &str, on: 
     }
     // Some have nothing to switch and only lead further.
     let role = if matches!(act, Act::Open(_) | Act::Url(_)) { Role::Button } else { Role::Toggle(on) };
-    let s = ui.spot(r, &format!("{title}: {sub}"), 17.0, act);
+    let s = ui.spot(r, &pair(title, sub), 17.0, act);
     s.role = role;
     s.alt = page(t);
     let mut a = r.inset(11.0, 0.0);
@@ -352,7 +376,7 @@ fn wide(ui: &mut Ui, r: Rect, t: Tile, glyph: char, title: &str, sub: &str, on: 
     if let Some(m) = more {
         let b = a.cut_right(22.0);
         ui.p.icon(g::RIGHT, b, 11.0, c.dim);
-        ui.spot(rect(b.x - 6.0, r.y, r.right() - b.x + 6.0, r.h), &format!("{title}: {}", tr("more")), 17.0, m);
+        ui.spot(rect(b.x - 6.0, r.y, r.right() - b.x + 6.0, r.h), &pair(title, tr("more")), 17.0, m);
     }
     ui.text(title, rect(a.x, a.cy() - 18.0, a.w, 18.0), 13.0, 600, c.text);
     ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, c.dim);
@@ -370,8 +394,8 @@ fn small(ui: &mut Ui, r: Rect, t: Tile, glyph: char, label: &str, on: Option<boo
     let name = rect(r.x + 2.0, r.bottom() - 25.0, r.w - 4.0, 16.0);
     // The same name as in the settings, or a shorter one where a language has no room for it.
     let short = if label == tr("Do not disturb") && ui.p.measure(label, 10.8, 400) > name.w { tr("Quiet") } else { label };
-    // Some languages need a little more room.
-    let size = (10.8 * name.w / ui.p.measure(short, 10.8, 400)).clamp(9.6, 10.8);
+    // Some languages need a little more room. Smaller letters are a little wider in proportion.
+    let size = (10.8 * (name.w - 1.0) / ui.p.measure(short, 10.8, 400)).clamp(9.6, 10.8);
     ui.center(short, name, size, 400, if lit { c.on_accent } else { c.dim });
     let s = ui.spot(r, label, 15.0, act);
     s.alt = page(t);
@@ -467,15 +491,16 @@ fn small_tile(ui: &mut Ui, r: Rect, t: Tile) {
             (st.sound.quiet, st.sound.quiet.map_or(page(t), |on| Act::Quiet(!on)))
         }
         Tile::Cast => (None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
+        Tile::Project => (None, Act::Url(smooth_platform::util::system("DisplaySwitch.exe"))),
         Tile::Accessibility => (None, page(t)),
         _ => return,
     };
     small(ui, r, t, glyph, name, on, act);
 }
 
-fn small_tiles(ui: &mut Ui, mut a: Rect) {
-    for row in tiles(ui.st, false).collect::<Vec<_>>().chunks(SMALL.0) {
-        for (t, r) in row.iter().zip(a.cut_top(SMALL.1).columns(SMALL.0, 8.0)) {
+fn small_tiles(ui: &mut Ui, mut a: Rect, (cols, h): (usize, f32)) {
+    for row in tiles(ui.st, false).collect::<Vec<_>>().chunks(cols) {
+        for (t, r) in row.iter().zip(a.cut_top(h).columns(cols, 8.0)) {
             small_tile(ui, r, *t);
         }
         a.cut_top(8.0);
@@ -496,13 +521,14 @@ fn level(ui: &mut Ui, r: Rect, v: f32, text: &str) {
     }
 }
 
-fn controls(ui: &mut Ui, mut a: Rect, in_list: bool) {
+fn controls(ui: &mut Ui, mut a: Rect, m: &Main) {
+    let in_list = m.scroll_controls;
     let (st, c) = (ui.st, ui.c);
     let all: Vec<_> = tiles(st, true).collect();
-    let mut area = a.cut_top(tiles_height(all.len(), WIDE));
-    for row in all.chunks(WIDE.0) {
+    let mut area = a.cut_top(tiles_height(all.len(), m.wide));
+    for row in all.chunks(m.wide.0) {
         // One without a neighbour has the row for itself.
-        for (t, r) in row.iter().zip(area.cut_top(WIDE.1).columns(row.len(), 8.0)) {
+        for (t, r) in row.iter().zip(area.cut_top(m.wide.1).columns(row.len(), 8.0)) {
             wide_tile(ui, r, *t);
         }
         area.cut_top(8.0);
@@ -527,7 +553,7 @@ fn controls(ui: &mut Ui, mut a: Rect, in_list: bool) {
     toggle.tip = Some(label.into());
 
     // Use the tile area so the volume control and the tray stay under the pointer.
-    let all = small_height(st);
+    let all = small_height(st, m.small);
     if st.mixer {
         ui.text(label, a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         a.cut_bottom(12.0);
@@ -541,11 +567,15 @@ fn controls(ui: &mut Ui, mut a: Rect, in_list: bool) {
         a.cut_bottom(8.0);
         ui.out.body = Some((a, all - 12.0));
     } else {
-        small_tiles(ui, a);
+        small_tiles(ui, a, m.small);
     }
 }
 
 fn background(ui: &mut Ui, mut a: Rect, cols: usize) {
+    for d in drives(ui.st) {
+        drive(ui, a.cut_top(46.0), d);
+        a.cut_top(8.0);
+    }
     let icons = tray(ui.st);
     if !icons.is_empty() {
         let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
@@ -568,7 +598,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
         if m.scroll_controls {
             ui.out.body = Some((a, m.controls));
         } else {
-            controls(ui, a, false);
+            controls(ui, a, &m);
         }
         background(ui, grid, m.cols);
     }
@@ -579,8 +609,10 @@ fn main(ui: &mut Ui, mut a: Rect) {
         ui.p.icon(battery_glyph(b), foot.cut_left(24.0), 18.0, battery_color(b, &c, c.text));
         foot.cut_left(6.0);
         let left = b.minutes.map(|m| format!(" · {}", smooth_core::i18n::span(m as i64 * 60))).unwrap_or_default();
-        let text = smooth_core::i18n::percent(b.percent) + &left;
-        let w = ui.p.measure(&text, 12.5, 400) + 2.0;
+        let percent = smooth_core::i18n::percent(b.percent);
+        let full = format!("{percent}{left}");
+        let w = ui.p.measure(&full, 12.5, 400) + 2.0;
+        let (text, w) = if w <= foot.w { (full, w) } else { (percent, foot.w) };
         ui.text(&text, foot.cut_left(w), 12.5, 400, c.dim);
         foot.cut_left(14.0);
     }
@@ -591,6 +623,30 @@ fn main(ui: &mut Ui, mut a: Rect) {
         let whole = tr("{} is listening").replace("{}", &name);
         // Next to the battery there is often only room for the name.
         ui.text(if ui.p.measure(&whole, 12.5, 400) <= foot.w { &whole } else { &name }, foot, 12.5, 400, c.dim);
+    }
+}
+
+/// A click opens it, the button lets go of it.
+fn drive(ui: &mut Ui, r: Rect, d: &Drive) {
+    let c = ui.c;
+    let (name, going) = (d.name(), ui.st.ejecting.contains(&d.number));
+    let free = || d.free().map(|n| tr("{} free").replace("{}", &bytes(n))).unwrap_or_default();
+    let sub = if going { tr("Ejecting…").into() } else { free() };
+    ui.card(r);
+    let mut q = r.inset(14.0, 0.0);
+    ui.p.icon(g::USB, q.cut_left(20.0), 16.0, c.text);
+    q.cut_left(12.0);
+    let label = tr("Eject");
+    let b = q.cut_right(ui.p.measure(label, 12.0, 600) + 24.0);
+    let b = b.center(b.w, 28.0);
+    q.cut_right(8.0);
+    ui.text(&name, if sub.is_empty() { q } else { rect(q.x, q.y + 5.0, q.w, 19.0) }, 13.0, 600, c.text);
+    ui.text(&sub, rect(q.x, q.y + 23.0, q.w, 16.0), 11.5, 400, c.dim);
+    if let Some(first) = d.disks.first().filter(|_| !going) {
+        ui.spot(r, &name, 16.0, Act::Url(format!("{}:\\", first.letter))).detail = sub;
+        ui.plate(b, 10.0, c.track);
+        ui.center(label, b, 12.0, 600, c.text);
+        ui.spot(b, &pair(label, name), 10.0, Act::Eject(d.number));
     }
 }
 
@@ -858,14 +914,14 @@ pub fn body(ui: &mut Ui, q: Quick) {
         Quick::Main => {
             let m = Main::new(st, ui.ctx);
             if m.scroll_controls {
-                controls(ui, a.cut_top(m.controls), true);
+                controls(ui, a.cut_top(m.controls), &m);
                 if m.scroll_tray {
                     background(ui, a, m.cols);
                 }
             } else if st.mixer {
                 sessions(ui, a);
             } else {
-                small_tiles(ui, a);
+                small_tiles(ui, a, m.small);
             }
         }
     }
@@ -875,7 +931,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
 fn part(ui: &mut Ui, r: Rect, title: &str, page: &str) {
     let mut r = r.inset(4.0, 0.0);
     let more = tr("Windows settings");
-    let b = ui.icon_button(r.cut_right(28.0).center(28.0, 28.0), g::SETTINGS, &format!("{title}: {more}"), Act::Url(page.into()));
+    let b = ui.icon_button(r.cut_right(28.0).center(28.0, 28.0), g::SETTINGS, &pair(title, more), Act::Url(page.into()));
     b.tip = Some(more.into());
     ui.text(title, r, 12.5, 600, ui.c.dim);
 }
@@ -976,7 +1032,7 @@ mod tests {
     #[test]
     fn crowded_trays_keep_a_separate_button_for_every_icon() {
         use crate::ui::tests::{screen, state, Easel};
-        use smooth_core::config::Island;
+        use smooth_core::config::{Edge, Island};
         let easel = Easel::new();
         let mut st = state();
         let mut icon = smooth_platform::tray::Icon::default();
@@ -987,15 +1043,32 @@ mod tests {
             st.tray.push(icon.clone());
         }
         st.cfg.quick.tiles = Tile::ALL.to_vec();
+        st.cfg.quick.drives = true;
+        st.drives = (0..4).map(|number| Drive { number, disks: vec![smooth_platform::stats::Disk { letter: 'E', ..Default::default() }] }).collect();
         st.cfg.bar.toggle_tray_hidden("app:chat:3");
-        for (arrow, floating, mixer) in [(false, false, false), (false, true, true), (true, true, false), (true, false, false)] {
-            let ctx = screen(420.0);
+        for (arrow, floating, mixer, edge) in [
+            (false, false, false, Edge::Bottom),
+            (false, true, true, Edge::Top),
+            (true, true, false, Edge::Bottom),
+            (true, false, false, Edge::Top),
+            (false, false, true, Edge::Left),
+            (true, false, false, Edge::Right),
+        ] {
+            let mut ctx = screen(420.0);
+            if edge.upright() {
+                ctx.w = 320.0;
+            }
+            st.cfg.bar.edge = edge;
             st.cfg.bar.tray_arrow = arrow;
             st.cfg.bar.floating_panels = floating;
             st.mixer = mixer;
             let what = if arrow { What::Widget(Island::Tray) } else { What::Quick(Quick::Main) };
             let size = if arrow { tray_size(&st, ctx) } else { size(&st, ctx, Quick::Main) };
             assert!(size.1 <= crate::layout::room(&st, ctx));
+            if st.cfg.bar.floats() {
+                let placed = crate::layout::popover(&st, ctx, Rect::default(), size);
+                assert_eq!((placed.w, placed.h), size, "the panel must fit beside the bar");
+            }
             let panel = easel.draw(&st, ctx, size, |ui| crate::views::draw(ui, &what));
             let (area, whole) = panel.body.expect("the grid must scroll");
             assert!(area.h >= 42.0 && area.h < whole && area.bottom() <= size.1);
@@ -1003,6 +1076,8 @@ mod tests {
                 assert!(panel.spots.iter().any(|s| matches!(s.act, Act::Open(What::Menu(Menu::Power))) && s.r.y >= area.bottom() && s.r.h == 36.0));
             }
             let list = easel.draw(&st, ctx, (area.w, whole), |ui| crate::views::body(ui, &what));
+            let eject: Vec<_> = list.spots.iter().filter(|s| matches!(s.act, Act::Eject(_))).collect();
+            assert_eq!(eject.len(), if arrow { 0 } else { 4 });
             let mut cells = vec![];
             let mut ids = vec![];
             for s in &list.spots {
@@ -1015,8 +1090,28 @@ mod tests {
                 ids.push(id);
             }
             assert_eq!(ids, st.tray_icons().iter().map(|&i| st.tray[i].id()).collect::<Vec<_>>());
+            assert!(eject.iter().all(|s| s.r.bottom() <= cells[0].y));
             assert!(whole - cells.last().unwrap().bottom() < 12.0, "the last row is reachable at the end");
         }
+    }
+    #[test]
+    fn narrow_quick_settings_wrap_tiles_above_the_tray() {
+        use crate::ui::tests::{screen, state, Easel};
+        use smooth_core::config::Edge;
+        let easel = Easel::new();
+        let mut st = state();
+        st.cfg.bar.edge = Edge::Left;
+        st.cfg.quick.tiles = vec![Tile::Network, Tile::Bluetooth, Tile::Focus, Tile::Quiet, Tile::Screenshot, Tile::ColourPicker];
+        let ctx = Ctx { w: 320.0, ..screen(900.0) };
+        let size = size(&st, ctx, Quick::Main);
+        let panel = easel.draw(&st, ctx, size, |ui| draw(ui, Quick::Main));
+        let tiles: Vec<_> = panel.spots.iter().filter(|s| s.r.h == SMALL_H).collect();
+        assert_eq!(tiles.len(), 4);
+        assert_eq!(tiles[0].r.y, tiles[1].r.y);
+        assert!(tiles[2].r.y >= tiles[0].r.bottom());
+        assert!(tiles.iter().all(|s| s.r.w >= 76.0 && s.r.right() <= size.0 - PAD));
+        let wide = panel.spots.iter().filter(|s| s.r.h == 62.0 && s.r.w == size.0 - 2.0 * PAD);
+        assert_eq!(wide.count(), 2);
     }
     #[test]
     fn mixer_keeps_volume_and_tray_in_place() {
@@ -1030,6 +1125,18 @@ mod tests {
         st.sound.sessions = vec![smooth_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true }; 10];
         assert_eq!(size(&st, ctx, Quick::Main), closed);
         assert_eq!(session_height(&st), 560.0);
+    }
+    #[test]
+    fn project_opens_the_windows_chooser_and_offers_display_settings() {
+        use crate::ui::tests::{screen, state, Easel};
+        let mut st = state();
+        st.cfg.quick.tiles = vec![Tile::Project];
+        let ctx = screen(1080.0);
+        let out = Easel::new().draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        let spot = out.spots.iter().find(|s| s.label == tr("Project")).unwrap();
+        assert!(matches!(spot.role, Role::Button));
+        assert!(matches!(&spot.act, Act::Url(path) if path == &smooth_platform::util::system("DisplaySwitch.exe")));
+        assert!(matches!(&spot.alt, Act::Url(url) if url == "ms-settings:display"));
     }
     #[test]
     fn every_tile_that_was_chosen_is_there_and_answers() {
@@ -1046,7 +1153,7 @@ mod tests {
             assert_eq!(out.spots.iter().map(|s| s.r.bottom()).fold(0.0, f32::max), h - PAD);
             let slider = out.spots.iter().find(|s| matches!(s.act, Act::Slide(Slide::Volume))).unwrap().r;
             let above = out.spots.iter().filter(|s| s.r.bottom() <= slider.y && s.r.w > 100.0).count();
-            let below = out.spots.iter().filter(|s| s.r.y >= slider.bottom() && s.r.h == SMALL.1).count();
+            let below = out.spots.iter().filter(|s| s.r.y >= slider.bottom() && s.r.h == SMALL_H).count();
             let wide = Tile::ALL[..n].iter().filter(|t| t.wide()).count();
             assert_eq!((above, below), (wide, n - wide));
         }
