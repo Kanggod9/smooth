@@ -224,15 +224,18 @@ goes back to where it was before Start.
 
 ## What was copied
 
-`core/stash.rs` keeps the list, `shell/clips.rs` does everything with it. Pictures are saved the way they were copied, each in a folder
-of its own, so that the file can have a name that says something wherever it is dragged to. The folder is named after the
-picture, so the same one is never there twice. There is room for 60 pictures and 150 other things, or for fewer or more if somebody wants that; what
-is kept for good does not count. What is to be forgotten after some days goes with the minute of the clock, so nothing runs for it.
+The clipboard list lives in `core/stash.rs`. The picture worker in `shell/jobs.rs` indexes the dimensions and every BGRA byte,
+then checks the encoded bytes or decoded pixels before reusing a file. Old names are lookup hints only.
+Collisions and unreadable files use separate locations. The list defaults to 60 pictures and 150 other items, excluding pinned ones.
 
-The list and its pictures are sealed with the key Windows keeps for the user (`platform/vault.rs`), so another account, or a disk in another
-computer, shows nothing. It does not help against programs of the same user. What older versions wrote is read as it is. A picture that another
-program is to see, because it is dragged out, opened, drawn on or shown in its folder, becomes an ordinary file before that and stays one: nobody
-knows how long the other program comes back to it. A list that cannot be opened is put aside as `stash.bad`.
+The writer seals history and pictures with user-scoped Windows DPAPI, including when `SMOOTH_HOME` is set.
+Protection failure leaves the last successful save in place and triggers a warning. An unavailable Windows key leaves the original file intact.
+Smooth can read old plaintext history and converts it on the next save. The background sweep encrypts legacy pictures
+without recreating a picture that has been deleted. Applications running as the same user can access these data.
+
+External viewers and drag targets receive separate temporary PNG files. The minute timer asks a worker to remove expired copies
+only while there is work to do. The first scan after startup also checks for copies left by earlier runs. The lifetime is ten minutes,
+with retries for busy files. The original stays sealed. Save edits to another location before the temporary file expires.
 
 Text that looks like an access key, a token or a private key is not remembered (`core/secrets.rs`). The patterns are few and strict: a commit, an address
 or a page about passwords has to stay. The text in a picture is read by Windows on this computer (`platform/ocr.rs`), and QR codes are made by
@@ -602,19 +605,27 @@ process means nothing. An app counts as gone when its entry is, and only then do
 The manual check and the scheduled check use the same endpoint. An empty release list leaves the installed copy in place.
 Smooth normally checks 40 seconds after startup and every six hours. Installation requires a user action.
 
-`core/release.rs` accepts release tags like `fork-v0.7.0`, `v0.7.0` and `0.7.0`. Both the release page and the download
-must match the repository and tag exactly. The expected file is `smooth.exe` on x64 and `smooth-arm64.exe` on ARM64.
-Smooth offers higher versions only. Before running the downloaded file, it checks the size and SHA-256 supplied by GitHub.
-The repository owner controls what gets published. The source check below catches a build attached by mistake.
+The exact repository, release tag, asset names, size limit and SHA-256 are checked in `core/release.rs`.
+Each processor uses its own executable name and adjacent `.sig` asset. The trusted public key is compiled from
+`.github/update-key.hex`. The private key stays with the publisher. The signed message is UTF-8 with a final line feed.
+Each of the following fields occupies one line in order.
 
-1. The download goes next to the program as `smooth.new.exe`. It must report the advertised version with `--version`
-   and the same repository with `--update-source`. A build that would switch updates back to upstream is discarded.
-2. The program is renamed to `smooth.old.exe`, the new one to `smooth.exe`.
-3. `smooth.old.exe --handover` waits for the running copy to end, starts the new one and watches it for 20 seconds. If it ends badly or has no
-   windows by then, the names are changed back, the old version starts, and says what happened.
-4. The new copy deletes `smooth.old.exe` once that is over.
+1. The literal string `Smooth update v1`
+2. The repository `Kanggod9/smooth`
+3. The filename `smooth.exe` or `smooth-arm64.exe`
+4. The canonical three-part version without the tag prefix
+5. The decimal byte count
+6. The lowercase SHA-256 digest of the executable
 
-Keep the asset names and both command-line replies stable across releases so older builds can verify new ones.
+Windows CNG verifies ECDSA P-256 over SHA-256 of this message. The 64 signature bytes are the two fixed-width 32-byte values in IEEE P1363 format.
+The first check authenticates the proposed file before offering an update. The release notes are display text outside the signature.
+Missing builds, rejected metadata and failed requests clear earlier offers. Only a verified release matching the running version can say it is current.
+
+After the user clicks Update, the worker compares the bytes with the signed metadata, creates `smooth.new.exe` exclusively
+and verifies that file under a read lock. Only then does it run the `--version` and `--update-source` compatibility probes.
+The running file becomes `smooth.old.exe` and the staged file takes its name. The previous program verifies the final path
+again before starting the replacement. It watches for 20 seconds and restores the previous program if startup fails.
+The new version removes the old executable after the handover. Keep the asset names and command-line replies stable for earlier clients.
 
 ## Files
 
@@ -622,7 +633,8 @@ In `%LOCALAPPDATA%\Smooth` (or the folder in `SMOOTH_HOME`):
 
 | | |
 |---|---|
-| `config.toml` | settings; read again when somebody else changes it; a wrong value falls back alone, an unreadable file is kept as `config.broken.toml` |
+| `config.toml` | editable settings with DPAPI-protected calendar and usage addresses. Private sources are excluded from exports and retained locally on import |
+| `calendars` | encrypted copies of remote calendars. The worker migrates old caches and removes obsolete copies even when the last subscription is removed |
 | `todos.json`, `events.json`, `stash.json`, `screen.json` | your data; `stash.json` is sealed |
 | `habits.json` | what was chosen in the search for which letters: the last 400, only apps, tools and pages of the settings |
 | `stash` | the pictures that were copied |
@@ -632,7 +644,9 @@ In `%LOCALAPPDATA%\Smooth` (or the folder in `SMOOTH_HOME`):
 | `claude.json`, `claude-….json` | the last plan limits Claude Code reported, one file for each account |
 | `crash.txt` | the last panic, if there was one; it is not sent anywhere |
 
-Every file is written next to the old one and then swapped in, so a power cut leaves either the old or the new version.
+The disk writer prepares private data before creating any file. It creates an exclusive `.smooth-write.<pid>.<counter>.tmp` next to the destination,
+flushes it and swaps it into place. Cleanup only removes regular files matching that exact pattern after an hour.
+A generation check and a worker-side lock prevent a late response from bringing back a removed calendar.
 
 ## Trying things
 

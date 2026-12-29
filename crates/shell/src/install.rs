@@ -161,6 +161,7 @@ pub fn uninstall() -> Done {
     if ours && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
         let _ = std::fs::remove_dir_all(util::data_dir());
     } else if ours {
+        let _ = crate::calendar_cache::prepare(&util::data_dir().join("calendars"), &[], || true);
         smooth_core::store::forget(&util::data_dir());
     }
     ask(tr("Smooth has been removed."), MB_OK | MB_ICONINFORMATION);

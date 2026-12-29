@@ -51,8 +51,16 @@ pub fn start(link: &Link, load: Load) -> bool {
     OURS.store(true, Relaxed);
     let eyes = link.clone();
     let run = move || unsafe {
-        if let Load::Files(all) = &load {
-            all.iter().for_each(|f| smooth_platform::vault::lend(f));
+        let mut load = load;
+        if let Load::Files(all) = &mut load {
+            for path in all {
+                let Ok(copy) = smooth_platform::vault::lend(path) else {
+                    OURS.store(false, Relaxed);
+                    link.send(Msg::Taken(false));
+                    return;
+                };
+                *path = copy;
+            }
         }
         let ole = OleInitialize(None);
         let me = GetCurrentThreadId();

@@ -2,6 +2,7 @@
 mod acts;
 mod app;
 mod ask;
+mod calendar_cache;
 mod clips;
 mod drop;
 mod guard;
@@ -14,6 +15,7 @@ mod overlay;
 mod pick;
 mod render;
 mod search;
+mod settings_file;
 mod start;
 mod state;
 mod surface;
@@ -37,6 +39,8 @@ const HELP: &str = "smooth [option]
   --install     copy to your programs, with a shortcut
   --uninstall   remove that copy
   --update-source  show the GitHub repository used for updates
+  --check-update   verify the latest release metadata without installing
+  --verify-update <file> <version>  verify a local update against its .sig
   --version";
 
 /// How long to wait for Explorer where there is nothing else to do.
@@ -46,7 +50,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
-    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version" | "--update-source") {
+    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version" | "--update-source" | "--verify-update" | "--check-update") {
         // A program without a console can still write to the one it was started from.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
@@ -80,6 +84,20 @@ fn main() {
         "--uninstall" => end(install::uninstall()),
         "--claude-statusline" => install::claude_line(),
         "--update-source" => println!("{}", smooth_core::release::REPO),
+        "--verify-update" => {
+            if args.len() != 3 || !update::verify_local(std::path::Path::new(arg(1)), arg(2)) {
+                eprintln!("Release verification failed");
+                std::process::exit(1);
+            }
+            println!("Verified Smooth {}", arg(2));
+        }
+        "--check-update" => match update::check() {
+            update::Answer::Newest(r) => println!("Verified Smooth {} {}", r.version, r.sum),
+            answer => {
+                eprintln!("{}", answer.error());
+                std::process::exit(1);
+            }
+        },
         "--version" => println!("{} {}", smooth_core::APP, env!("CARGO_PKG_VERSION")),
         "--help" | "-h" | "/?" => println!("{HELP}"),
         other => {

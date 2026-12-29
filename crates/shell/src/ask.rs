@@ -294,7 +294,7 @@ Set-Content "$PSScriptRoot\a.txt" $a
 Set-Content "$PSScriptRoot\b.txt" $b
 '{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":19,"resetsAt":700}}}}'
 Start-Sleep 300"#;
-        let (exe, dir) = fake("codex", "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0fake.ps1\"");
+        let (exe, dir) = fake("codex", "powershell -NoProfile -File \"%~dp0fake.ps1\"");
         std::fs::write(dir.join("fake.ps1"), script).unwrap();
         let Ok(Report::Limits(p)) = codex(&exe, &dir, PATIENCE) else { panic!("no limits") };
         assert_eq!((p.id.as_str(), p.windows[0].used), ("codex", 19.0));

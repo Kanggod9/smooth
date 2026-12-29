@@ -1,7 +1,7 @@
 name: release
 on:
   push:
-    tags: ["v*"]
+    tags: ["fork-v*", "v*"]
 
 permissions: {}
 
@@ -9,51 +9,52 @@ env:
   TAG: ${{ github.ref_name }}
 
 jobs:
-  # Everything that runs code of others, such as the build scripts of libraries, happens here and may only read.
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: windows-latest, file: smooth.exe }
           - { os: windows-11-arm, file: smooth-arm64.exe }
     runs-on: ${{ matrix.os }}
-    # Nobody waits for a version because the one for ARM64 did not work out.
     continue-on-error: ${{ matrix.file != 'smooth.exe' }}
     permissions:
       contents: read
-    defaults:
-      run:
-        shell: bash
+    env:
+      FILE: ${{ matrix.file }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: The tag, the program and the changelog agree
+      - name: Check the release tag, program version and notes
         run: |
-          v="${TAG#v}"
-          grep -qx "version = \"$v\"" Cargo.toml
-          awk -v v="$v" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
-          grep -q '[^[:space:]]' notes.md
+          python -B .github/test_release.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = python -B .github/release_info.py $env:TAG notes.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p smooth-shell
-      - name: It says what it should
-        run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"
-      - name: It starts on a fresh Windows, without the Visual C++ runtime
-        run: "! grep -aqi vcruntime140 target/release/smooth.exe"
-      - run: mkdir out && cp target/release/smooth.exe "out/$FILE" && cd out && sha256sum -t "$FILE" > "$FILE.sha256"
-        env:
-          FILE: ${{ matrix.file }}
-      - if: matrix.file == 'smooth.exe'
-        run: cp notes.md out
-      - uses: actions/upload-artifact@v4
+      - name: Verify the executable and stage the artifact
+        run: |
+          $binary = (Resolve-Path -LiteralPath 'target\release\smooth.exe').Path
+          $version = & $binary --version | Out-String
+          if ($LASTEXITCODE -ne 0 -or $version.Trim() -cne "Smooth $env:VERSION") { throw 'Wrong version' }
+          $source = & $binary --update-source | Out-String
+          if ($LASTEXITCODE -ne 0 -or $source.Trim() -cne $env:GITHUB_REPOSITORY) { throw 'Wrong update repository' }
+          if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($binary)) -match 'vcruntime140') { throw 'External VC runtime' }
+          New-Item -ItemType Directory -Path 'out' | Out-Null
+          Copy-Item -LiteralPath $binary -Destination (Join-Path 'out' $env:FILE)
+          if ($env:FILE -eq 'smooth.exe') { Copy-Item -LiteralPath 'notes.md' -Destination 'out' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.file }}
           path: out
           if-no-files-found: error
 
-  # Only this may write, and it runs nothing but the steps below.
-  publish:
+  # This job never executes the code or binaries it receives. The private key stays off CI.
+  draft:
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -61,28 +62,29 @@ jobs:
       id-token: write
       attestations: write
       artifact-metadata: write
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           merge-multiple: true
           path: out
-      - run: cat smooth*.sha256 > SHA256SUMS.txt && sha256sum --check --strict SHA256SUMS.txt
-        working-directory: out
       - name: Attest build provenance
-        uses: actions/attest@v4
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: out/smooth*.exe
-      # Running copies look for the file with the name for their processor, and compare it with the sum GitHub keeps.
-      - run: gh release create "$TAG" out/smooth*.exe out/SHA256SUMS.txt --verify-tag --title "Smooth ${TAG#v}" --notes-file out/notes.md
-      # The version is out by now, so a Discord that does not answer must not make this look like a failure.
-      - name: Tell the Discord server
-        continue-on-error: true
+      - name: Prepare a draft for local signature verification and publication
+        shell: pwsh
+        working-directory: out
         env:
-          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-        run: python3 .github/announce.py "$TAG" out/notes.md
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:TAG -cnotmatch '^(?:fork-)?v([0-9]+\.[0-9]+\.[0-9]+)$') { throw 'Invalid tag' }
+          $version = $Matches[1]
+          $files = @('smooth.exe')
+          if (Test-Path -LiteralPath 'smooth-arm64.exe') { $files += 'smooth-arm64.exe' }
+          $sums = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          $sums | Set-Content -LiteralPath 'SHA256SUMS.txt' -Encoding ascii
+          gh release create $env:TAG @files SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "Smooth $version" --notes-file notes.md

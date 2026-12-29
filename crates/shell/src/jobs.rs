@@ -89,6 +89,8 @@ pub enum Msg {
     Dropped(Vec<smooth_core::tasks::Shortcut>, Option<String>),
     /// A file that could not be written.
     NotSaved(PathBuf),
+    /// A private file that cannot be saved securely on this computer.
+    PrivateSaveFailed,
     Icon(String, Option<Pixels>),
     /// The id and the name of an app that is gone, or what went wrong.
     Uninstalled(String, String, Result<(), String>),
@@ -223,8 +225,8 @@ pub fn clips(link: &Link) -> Sender<()> {
             let c = os::clipboard::read_changed(reader, &mut sequence).and_then(|c| match c {
                 os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
                 os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
-                os::clipboard::Clip::Image(p) => keep_picture(&p, None, shot()),
-                os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), shot()),
+                os::clipboard::Clip::Image(p) => keep_picture(&link, &p, None, shot()),
+                os::clipboard::Clip::Png(b) => keep_picture(&link, &os::image::decode(&b, 0).ok()?, Some(&b), shot()),
             });
             if let Some(c) = c {
                 link.send(Msg::Copied(c));
@@ -240,7 +242,7 @@ pub fn bring(link: &Link, pictures: Vec<Vec<u8>>, text: Option<String>) {
         let one = |b: &Vec<u8>| {
             let png = b.starts_with(b"\x89PNG").then_some(&b[..]);
             // Never a screenshot, whatever was pressed a moment ago.
-            keep_picture(&os::image::decode(b, 0).ok()?, png, false)
+            keep_picture(&link, &os::image::decode(b, 0).ok()?, png, false)
         };
         link.send(Msg::Brought(pictures.iter().filter_map(one).collect(), text));
     });
@@ -249,34 +251,85 @@ pub fn bring(link: &Link, pictures: Vec<Vec<u8>>, text: Option<String>) {
 pub const BIG: u32 = 720;
 /// Save a picture that was copied. It gets a name that says something wherever it is dragged to, in a
 /// folder of its own.
-fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<Copied> {
-    let dir = data_dir().join("stash");
-    // The same picture gets the same name, so copying it twice keeps it once.
-    let sum = p.bgra.as_chunks::<8>().0.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(0x517c_c1b7_2722_0a95));
-    let own = dir.join(format!("{sum:016x}"));
-    // Versions before 0.4 had no folders.
-    let old = own.with_extension("png");
-    let there = || std::fs::read_dir(&own).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png"));
-    let path = Some(old).filter(|o| o.exists()).or_else(there).unwrap_or_else(|| {
-        let what = if shot { tr("Screenshot") } else { tr("Picture") };
-        own.join(format!("{what} {}.png", date::stamp(os::util::local_now())))
-    });
-    let bytes = match os::vault::read(&path) {
-        Ok(b) => b.len(),
-        // Not there yet, or sealed with a key that is gone.
-        Err(_) => {
-            let b = png.map_or_else(|| os::image::png(p), |b| Ok(b.to_vec())).ok()?;
-            let n = b.len();
-            smooth_core::store::write_atomic(&path, &os::vault::seal(b)).ok()?;
-            n
-        }
-    };
+fn keep_picture(link: &Link, p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<Copied> {
+    let (path, bytes) = save_picture(&data_dir().join("stash"), p, png, shot).inspect_err(|_| link.send(Msg::PrivateSaveFailed)).ok()?;
     let k = (BIG as f32 / p.w.max(p.h) as f32).min(1.0);
     Some(Copied {
         picture: Some(Picture { w: p.w, h: p.h, bytes: bytes as u64, shot }),
         small: shot.then(|| p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
         kind: StashKind::Image(path.to_string_lossy().into_owned()),
     })
+}
+
+/// Keep the previous index for looking up old pictures. Mix in both dimensions and every
+/// trailing byte for new ones. Neither index is proof of equality.
+fn picture_ids(p: &Pixels) -> (u64, u64) {
+    let mix = |h: u64, n: u64| (h.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let (words, rest) = p.bgra.as_chunks::<8>();
+    let old = words.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| mix(h, u64::from_le_bytes(*c)));
+    let size = (u64::from(p.w) << 32) | u64::from(p.h);
+    (rest.iter().fold(mix(old, size), |h, &b| mix(h, u64::from(b))), old)
+}
+
+fn save_picture(dir: &Path, p: &Pixels, png: Option<&[u8]>, shot: bool) -> std::io::Result<(PathBuf, usize)> {
+    use std::{fs, io};
+    // Dropping and copying can happen together on two different workers.
+    static PICTURES: Mutex<()> = Mutex::new(());
+    let _lock = PICTURES.lock().unwrap();
+    fs::create_dir_all(dir)?;
+    if !os::vault::ordinary(dir, true) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let (sum, old) = picture_ids(p);
+    // An unreadable file or a hash collision must never replace an earlier picture.
+    for id in std::iter::once(old).chain((0..32).map(|n| sum.wrapping_add(n))) {
+        let folder = dir.join(format!("{id:016x}"));
+        let legacy = folder.with_extension("png");
+        let matches = |path: &Path| {
+            if !os::vault::picture(dir, path) || !os::vault::ordinary(path, false) {
+                return None;
+            }
+            let stored = fs::read(path).ok()?;
+            let plain = !os::vault::sealed(&stored);
+            let b = os::vault::unseal(stored).ok()?;
+            if png != Some(&b[..]) && !os::image::decode(&b, 0).is_ok_and(|other| other == *p) {
+                return None;
+            }
+            Some((b.len(), plain))
+        };
+        let reuse = |path: PathBuf, (n, plain): (usize, bool)| {
+            if plain {
+                os::vault::protect_picture(&path)?;
+            }
+            Ok((path, n))
+        };
+        if let Some(found) = matches(&legacy) {
+            return reuse(legacy, found);
+        }
+        if os::vault::ordinary(&folder, true) {
+            for e in fs::read_dir(&folder)?.flatten() {
+                if let Some(found) = matches(&e.path()) {
+                    return reuse(e.path(), found);
+                }
+            }
+            continue;
+        }
+        if id == old && old != sum || legacy.exists() {
+            continue;
+        }
+        let bytes = png.map_or_else(|| os::image::png(p).map_err(io::Error::other), |b| Ok(b.to_vec()))?;
+        let n = bytes.len();
+        let encrypted = os::vault::seal(bytes)?;
+        match fs::create_dir(&folder) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            other => other?,
+        }
+        let what = if shot { tr("Screenshot") } else { tr("Picture") };
+        let path = folder.join(format!("{what} {}.png", date::stamp(os::util::local_now())));
+        smooth_core::store::write_atomic(&path, &encrypted)?;
+        return Ok((path, n));
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 pub fn reads(link: &Link) {
@@ -496,36 +549,38 @@ pub fn here(link: &Link) {
 }
 /// Calendars from last year to next year; a calendar that cannot be fetched keeps its last copy.
 pub fn calendars(link: &Link, urls: Vec<String>) {
-    // Many years of appointments can be longer than other documents.
-    const LARGEST: usize = 32 << 20;
+    use crate::calendar_cache as cache;
     let (link, turn) = (link.clone(), CALENDARS.next());
     thread("calendars", move || {
         let today = Date::of(os::util::local_now());
         let dir = data_dir().join("calendars");
-        let _ = std::fs::create_dir_all(&dir);
+        let current = || CALENDARS.counts(turn);
+        if cache::prepare(&dir, &urls, current).is_err() {
+            link.send(Msg::PrivateSaveFailed);
+        }
         let mut all = vec![];
         for u in &urls {
-            let local = std::path::Path::new(u).is_file();
-            let copy = dir.join(format!("{:016x}.ics", hash(u)));
-            let text = if local {
-                ics::read_file(std::path::Path::new(u), LARGEST).unwrap_or_default()
-            } else {
-                match os::web::get_up_to(u, LARGEST) {
+            if !current() {
+                return;
+            }
+            let text = if let Some(url) = feeds::calendar(u) {
+                match os::web::get_up_to(&url, cache::LARGEST) {
                     Ok(t) if ics::whole(&t) => {
-                        let _ = smooth_core::store::write_atomic(&copy, t.as_bytes());
+                        if cache::save(&dir, &url, &t, current).is_err() {
+                            link.send(Msg::PrivateSaveFailed);
+                        }
                         t
                     }
-                    _ => std::fs::read_to_string(&copy).unwrap_or_default(),
+                    _ => cache::read(&dir, &url).unwrap_or_default(),
                 }
+            } else {
+                ics::read_file(Path::new(u), cache::LARGEST).unwrap_or_default()
             };
             all.extend(ics::events(&text, today.add(-60), today.add(370), &to_local));
         }
         all.sort_by_key(|e| e.start);
         link.send(Msg::Events(turn, all));
     });
-}
-fn hash(s: &str) -> u64 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 pub fn github(link: &Link, user: &str) {
     if user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -833,7 +888,7 @@ pub fn keep_settings(link: &Link, cfg: Config) {
     let link = link.clone();
     thread("settings", move || {
         if let Some(p) = crate::pick::settings(true) {
-            link.send(Msg::Kept(cfg.save(Path::new(&p)).map_err(|e| e.to_string())));
+            link.send(Msg::Kept(cfg.export(Path::new(&p)).map_err(|e| e.to_string())));
         }
     });
 }
@@ -850,6 +905,48 @@ pub fn load_settings(link: &Link) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_images_include_the_last_pixel_and_compare_before_reuse() {
+        use std::fs;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+        let dir = std::env::temp_dir().join(format!("smooth-pixels-{}", std::process::id()));
+        let picture = |w: u32, h: u32, blue: u8| {
+            let mut bgra = [40, 30, 20, 255].repeat((w * h) as usize);
+            bgra[(w * h - 1) as usize * 4] = blue;
+            Pixels { w, h, bgra }
+        };
+        let save = |p: &Pixels| save_picture(&dir, p, None, false).unwrap().0;
+        for w in [1, 2, 3] {
+            let (a, b) = (picture(w, 1, 50), picture(w, 1, 51));
+            let (pa, pb) = (save(&a), save(&b));
+            assert_ne!(picture_ids(&a).0, picture_ids(&b).0);
+            assert_ne!(pa, pb);
+            assert_eq!(save(&a), pa);
+            assert!(os::vault::sealed(&fs::read(&pa).unwrap()));
+            assert_eq!(os::image::decode(&os::vault::read(&pb).unwrap(), 0).unwrap(), b);
+            if w % 2 == 1 {
+                assert_eq!(picture_ids(&a).1, picture_ids(&b).1, "the original index missed the last pixel");
+            }
+            // A collision, including one left by a previous version, must not cost either picture.
+            let wrong = fs::read(&pb).unwrap();
+            fs::write(&pa, &wrong).unwrap();
+            let next = save(&a);
+            assert_ne!(next, pa);
+            assert_eq!(fs::read(&pa).unwrap(), wrong);
+            assert_eq!(os::image::decode(&os::vault::read(next).unwrap(), 0).unwrap(), a);
+        }
+        assert_ne!(save(&picture(2, 3, 66)), save(&picture(3, 2, 66)));
+        let legacy = picture(5, 1, 4);
+        let path = dir.join(format!("{:016x}.png", picture_ids(&legacy).1));
+        fs::write(&path, os::image::png(&legacy).unwrap()).unwrap();
+        assert_eq!(save(&legacy), path);
+        assert!(os::vault::sealed(&fs::read(&path).unwrap()));
+        assert_ne!(save(&picture(5, 1, 3)), path);
+        fs::remove_dir_all(dir).unwrap();
+        unsafe { CoUninitialize() };
+    }
 
     #[test]
     fn claude_app_file_finds_msix_and_picks_newest() {

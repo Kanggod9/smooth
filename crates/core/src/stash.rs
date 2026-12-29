@@ -169,6 +169,10 @@ pub fn names(items: &[StashItem]) -> HashSet<String> {
     });
     paths.flat_map(|p| p.split(['\\', '/'])).map(str::to_lowercase).collect()
 }
+/// The folder (or the old file stem) of a saved picture.
+pub fn picture_id(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
 /// Pictures in the stash folder `dir` that are on no list, each a file or the folder it has for itself.
 /// `lost` is where a list goes that could not be read.
 pub fn strays(dir: &Path, names: &HashSet<String>, lost: &Path, now: SystemTime) -> Vec<PathBuf> {
@@ -176,13 +180,12 @@ pub fn strays(dir: &Path, names: &HashSet<String>, lost: &Path, now: SystemTime)
     if lost.exists() && !old(lost) {
         return vec![];
     }
-    let ours = |name: &str| {
-        let sum = name.strip_suffix(".png").unwrap_or(name);
-        sum.len() == 16 && sum.bytes().all(|b| b.is_ascii_hexdigit()) && !names.contains(name)
+    let ours = |e: &std::fs::DirEntry| {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        let Ok(t) = e.file_type() else { return false };
+        !names.contains(&name) && ((t.is_dir() && picture_id(&name)) || (t.is_file() && name.strip_suffix(".png").is_some_and(picture_id)))
     };
-    // Not through a link: what is behind it lies elsewhere.
-    let all = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()));
-    all.filter(|e| ours(&e.file_name().to_string_lossy().to_lowercase())).map(|e| e.path()).filter(|p| old(p)).collect()
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter(ours).map(|e| e.path()).filter(|p| old(p)).collect()
 }
 
 /// Lines read from a picture as one text. Between the signs of Chinese and Japanese the reader leaves spaces that nobody wrote.
@@ -354,10 +357,10 @@ mod tests {
     fn a_picture_on_no_list_goes_after_a_while() {
         let dir = std::env::temp_dir().join(format!("smooth-strays-{}", std::process::id()));
         let (known, stray) = ("0123456789abcdef", "fedcba9876543210");
-        for f in [known, stray, "holiday"] {
+        for f in [known, stray, "holiday", "000000000000000b.png"] {
             std::fs::create_dir_all(dir.join(f)).unwrap();
         }
-        for f in ["00000000000000aa.png", "notes.txt"] {
+        for f in ["00000000000000aa.png", "notes.txt", "000000000000000c"] {
             std::fs::write(dir.join(f), "x").unwrap();
         }
         let mut s = Stash::default();

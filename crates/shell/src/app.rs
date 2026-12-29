@@ -280,6 +280,9 @@ pub struct App {
     /// What to show if no other song follows.
     next_track: Option<media::Track>,
     pub unsaved: Unsaved,
+    stash_locked: bool,
+    config_locked: bool,
+    warned_save: Option<Instant>,
     writer: store::Writer,
     lister: wins::Lister,
     walls: HashMap<isize, Rc<Bitmap>>,
@@ -434,7 +437,13 @@ impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
         let config_at = written(&file(CONFIG));
-        let cfg = Config::load(&file(CONFIG));
+        let mut cfg = Config::load(&file(CONFIG));
+        let migration = crate::settings_file::unlock(&mut cfg);
+        let config_locked = migration.is_err();
+        if config_locked {
+            cfg.feeds.calendars.clear();
+            cfg.ai.sources.clear();
+        }
         let look = util::system_look();
         win::register()?;
         let host = win::host()?;
@@ -445,7 +454,11 @@ impl App {
         st.user = util::user_name();
         st.todos = store::load(&file(TODOS));
         st.own = store::load(&file(OWN));
-        st.stash = store::load_with(&file(STASH), vault::unseal);
+        let (mut legacy, mut stash_locked) = (false, false);
+        st.stash = store::load_with(&file(STASH), |b| {
+            legacy = !vault::sealed(&b);
+            vault::unseal(b).inspect_err(|_| stash_locked = true)
+        });
         st.stash.most = Some(st.cfg.feeds.remember);
         st.screen = store::load(&file(SCREEN));
         st.habits = store::load(&file(HABITS));
@@ -491,6 +504,9 @@ impl App {
             timers: vec![],
             next_track: None,
             unsaved: Unsaved::default(),
+            stash_locked,
+            config_locked,
+            warned_save: None,
             writer,
             lister: wins::Lister::default(),
             walls: HashMap::new(),
@@ -568,11 +584,20 @@ impl App {
             quit: false,
         };
         a.tidy();
-        if a.st.stash.forget_codes() {
+        if migration.unwrap_or(false) {
+            a.unsaved.config = true;
+            a.after(Tick::Save, 0);
+        }
+        if a.st.stash.forget_codes() || legacy {
             a.unsaved.stash = true;
             a.after(Tick::Save, 1000);
         }
-        crate::clips::sweep(&a.st.stash);
+        if stash_locked || config_locked {
+            a.link.send(Msg::PrivateSaveFailed);
+        }
+        if !stash_locked {
+            crate::clips::sweep(&a.st.stash, &a.link);
+        }
         a.look();
         a.windows();
         a.build()?;
@@ -896,6 +921,7 @@ impl App {
         match t {
             Tick::StartGroup => self.arm_start_group(),
             Tick::Minute => {
+                vault::expire_shares();
                 let was = std::mem::replace(&mut self.st.now, util::local_now());
                 let was_day = was.div_euclid(86_400);
                 self.remind(was);
@@ -1092,8 +1118,10 @@ impl App {
             Tick::Calendars => {
                 let urls = self.st.cfg.feeds.calendars.clone();
                 if !urls.is_empty() {
-                    jobs::calendars(&self.link, urls);
                     self.after(Tick::Calendars, 30 * 60_000);
+                }
+                if !self.config_locked {
+                    jobs::calendars(&self.link, urls);
                 }
             }
             Tick::Github => {
@@ -1121,7 +1149,8 @@ impl App {
             }
             Tick::Update => {
                 if self.st.cfg.general.updates {
-                    if !self.st.update.busy() {
+                    if self.st.update.begin_check(false) {
+                        self.dirty |= topic::UPDATE;
                         crate::update::look(&self.link);
                     }
                     self.after(Tick::Update, LOOK);
@@ -1678,6 +1707,7 @@ impl App {
                 self.dirty |= topic::APPS;
             }
             Msg::NotSaved(p) => self.not_saved(&p),
+            Msg::PrivateSaveFailed => self.warn_save(),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => {
                 self.tray_foreground(false);
@@ -1942,9 +1972,10 @@ impl App {
             Msg::Kept(Ok(())) => self.say(tr("The settings are saved"), ""),
             Msg::Kept(Err(e)) => self.say(tr("That did not work"), &e),
             Msg::Loaded(None) => self.say(tr("That did not work"), tr("This file does not hold settings of Smooth")),
-            Msg::Loaded(Some(new)) => {
+            Msg::Loaded(Some(mut new)) => {
                 // Which programs start is not for a file to say that may come from somebody else.
                 self.set(|c| {
+                    crate::settings_file::keep_sources(c, &mut new);
                     let general = smooth_core::config::General { welcomed: c.general.welcomed, ..new.general.clone() };
                     *c = Config { general, tools: std::mem::take(&mut c.tools), ..*new };
                 });
@@ -3374,8 +3405,7 @@ impl App {
         }
     }
     pub fn look_for_update(&mut self) {
-        if !self.st.update.busy() {
-            self.st.update.stage = Stage::Looking;
+        if self.st.update.begin_check(true) {
             self.dirty |= topic::UPDATE;
             crate::update::look(&self.link);
         }
@@ -3389,17 +3419,11 @@ impl App {
         if u.busy() {
             return;
         }
-        let asked = u.stage == Stage::Looking;
-        u.stage = Stage::Rest;
-        match a {
-            Answer::Newest(r) => (u.release, u.looked) = (Some(r), Some(util::local_now())),
-            Answer::Nothing => (u.release, u.looked) = (None, Some(util::local_now())),
-            Answer::Silence => {
-                if asked {
-                    u.stage = Stage::Failed(tr("GitHub does not answer").into());
-                }
-                self.later(Tick::Update, 30 * 60_000);
-            }
+        let asked = matches!(u.stage, Stage::Looking { manual: true });
+        let retry = matches!(a, Answer::Silence);
+        u.checked(a, util::local_now());
+        if retry {
+            self.later(Tick::Update, 30 * 60_000);
         }
         self.dirty |= topic::UPDATE;
         // Told once for each version, and not while somebody wants quiet. A later look tells it then.
@@ -3636,9 +3660,18 @@ impl App {
         }
         let Ok(text) = std::fs::read_to_string(&path) else { return self.after(Tick::Reread, 1000) };
         self.config_at = at;
-        if let Some(c) = Config::changed(&text) {
+        if let Some(mut c) = Config::changed(&text) {
+            let Ok(legacy) = crate::settings_file::unlock(&mut c) else {
+                self.config_locked = true;
+                self.warn_save();
+                return;
+            };
+            self.config_locked = false;
             self.set(|now| *now = c);
-            self.unsaved.config = false;
+            self.unsaved.config = legacy;
+            if legacy {
+                self.later(Tick::Save, 0);
+            }
         }
     }
 
@@ -3646,8 +3679,9 @@ impl App {
         let u = std::mem::take(&mut self.unsaved);
         let (st, to) = (&self.st, &self.writer);
         let mut ok = true;
-        if u.config {
-            ok &= st.cfg.text().and_then(|t| to.write(file(CONFIG), t.into_bytes(), |b| b)).is_ok();
+        if u.config && !self.config_locked {
+            let cfg = st.cfg.clone();
+            ok &= to.write_with(file(CONFIG), move || crate::settings_file::encode(cfg)).is_ok();
         }
         if u.todos {
             ok &= to.save(file(TODOS), &st.todos).is_ok();
@@ -3655,7 +3689,7 @@ impl App {
         if u.own {
             ok &= to.save(file(OWN), &st.own).is_ok();
         }
-        if u.stash {
+        if u.stash && !self.stash_locked {
             ok &= serde_json::to_vec(&st.stash).is_ok_and(|b| to.write(file(STASH), b, vault::seal).is_ok());
         }
         if u.screen {
@@ -3664,10 +3698,21 @@ impl App {
         if u.habits {
             ok &= to.save(file(HABITS), &st.habits).is_ok();
         }
+        if (u.stash && self.stash_locked) || (u.config && self.config_locked) {
+            self.warn_save();
+        }
         if !ok {
             // The disk may be full or busy; what is not written yet is not forgotten.
             self.unsaved = u;
+            self.warn_save();
             self.later(Tick::Save, 30_000);
+        }
+    }
+    fn warn_save(&mut self) {
+        if self.warned_save.is_none_or(|when| when.elapsed() >= Duration::from_secs(300)) {
+            self.warned_save = Some(Instant::now());
+            let why = if self.config_locked || self.stash_locked { tr("This file cannot be read") } else { "" };
+            self.say(tr("Could not save securely"), why);
         }
     }
     /// The same for a file that could not be written on the other thread.
@@ -3682,6 +3727,7 @@ impl App {
             Some(HABITS) => u.habits = true,
             _ => return,
         }
+        self.warn_save();
         self.after(Tick::Save, 30_000);
     }
     /// Save, and wait for the disk: the program or the computer may be gone in a moment.

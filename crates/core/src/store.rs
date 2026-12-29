@@ -14,8 +14,7 @@ use std::time::Duration;
 static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
 
 /// Turns what is in a file into what is written there, or back.
-pub type Open = fn(Vec<u8>) -> std::io::Result<Vec<u8>>;
-pub type Seal = fn(Vec<u8>) -> Vec<u8>;
+pub type Seal = fn(Vec<u8>) -> std::io::Result<Vec<u8>>;
 
 /// The text of a file, or `None` if there is no such file. What the program cannot read it would
 /// replace with the next save, so a file that is busy is tried again, and one that is not proper
@@ -23,11 +22,17 @@ pub type Seal = fn(Vec<u8>) -> Vec<u8>;
 pub fn read(path: &Path) -> Option<String> {
     read_with(path, Ok)
 }
-fn read_with(path: &Path, open: Open) -> Option<String> {
+fn read_with(path: &Path, mut open: impl FnMut(Vec<u8>) -> std::io::Result<Vec<u8>>) -> Option<String> {
     for wait in [0, 50, 150, 400, 900] {
         std::thread::sleep(Duration::from_millis(wait));
-        match std::fs::read(path).and_then(open) {
+        match std::fs::read(path) {
             Ok(b) => {
+                let b = match open(b) {
+                    Ok(b) => b,
+                    // The key may only be temporarily unavailable. The caller will leave this file alone.
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return None,
+                    Err(_) => continue,
+                };
                 if let Some(b) = b.strip_prefix(&[0xff, 0xfe]) {
                     // What Notepad calls Unicode. Keep the original before any lossy recovery, as for UTF-8.
                     let (pairs, tail) = b.as_chunks::<2>();
@@ -72,7 +77,7 @@ fn keep_bad(path: &Path, copy: bool) -> std::io::Result<()> {
 pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
     load_with(path, Ok)
 }
-pub fn load_with<T: DeserializeOwned + Default>(path: &Path, open: Open) -> T {
+pub fn load_with<T: DeserializeOwned + Default>(path: &Path, open: impl FnMut(Vec<u8>) -> std::io::Result<Vec<u8>>) -> T {
     let Some(text) = read_with(path, open) else { return T::default() };
     if let Ok(all) = serde_json::from_str(&text) {
         return all;
@@ -108,22 +113,32 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, bytes, |tmp, dest| std::fs::rename(tmp, dest))
+}
+
+/// The last step may require a file still to exist, e.g. while migrating a clipboard picture.
+pub fn write_atomic_with(path: &Path, bytes: &[u8], install: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     // Every writer has a file of its own: several status lines may run at once.
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Relaxed)));
-    let tmp = path.with_file_name(name);
-    let done = write_beside(path, &tmp, bytes);
-    if done.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    for _ in 0..16 {
+        let tmp = path.with_file_name(format!(".smooth-write.{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Relaxed)));
+        // A reused process id can leave someone else's file at this name. Never truncate or unlink it.
+        let f = match std::fs::File::create_new(&tmp) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            other => other?,
+        };
+        let done = write_beside(path, f, bytes).and_then(|_| install(&tmp, path));
+        if done.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return done;
     }
-    done
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
-fn write_beside(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = std::fs::File::create(tmp)?;
+fn write_beside(path: &Path, mut f: std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
     f.write_all(bytes)?;
     // Or a power cut could leave the new name with nothing behind it.
     f.sync_all()?;
@@ -135,14 +150,18 @@ fn write_beside(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
             _ => unread.retain(|p| p != path),
         }
     }
-    drop(unread);
-    std::fs::rename(tmp, path)
+    Ok(())
 }
-/// What is left in our folder of writing that was cut short. Nobody writes for an hour.
+fn temporary(name: &str) -> bool {
+    let Some(ids) = name.strip_prefix(".smooth-write.").and_then(|s| s.strip_suffix(".tmp")) else { return false };
+    let Some((pid, n)) = ids.split_once('.') else { return false };
+    pid.parse::<u32>().is_ok_and(|v| v != 0 && v.to_string() == pid) && n.parse::<u64>().is_ok_and(|v| v.to_string() == n)
+}
+/// Only the private names made by write_atomic. A custom data directory may be shared.
 pub fn tidy(dir: &Path) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let old = || e.metadata().ok()?.modified().ok()?.elapsed().ok();
-        if e.path().extension().is_some_and(|x| x == "tmp") && old().is_some_and(|d| d.as_secs() > 3600) {
+        if e.file_name().to_str().is_some_and(temporary) && e.file_type().is_ok_and(|t| t.is_file()) && old().is_some_and(|d| d.as_secs() > 3600) {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -153,8 +172,9 @@ static WRITER: OnceLock<Sender<Job>> = OnceLock::new();
 
 /// Writes files one after the other on a thread of its own, so that nothing on the screen waits for the disk.
 pub struct Writer(Sender<Job>);
+type Prepare = Box<dyn FnOnce() -> std::io::Result<Vec<u8>> + Send>;
 enum Job {
-    Write(PathBuf, Vec<u8>, Seal),
+    Write(PathBuf, Prepare),
     /// Says when everything before it is done.
     Done(Sender<()>),
 }
@@ -166,8 +186,8 @@ impl Writer {
         let _ = std::thread::Builder::new().name("writer".into()).spawn(move || {
             for job in jobs {
                 match job {
-                    Job::Write(path, bytes, seal) => {
-                        if write_atomic(&path, &seal(bytes)).is_err() {
+                    Job::Write(path, prepare) => {
+                        if prepare().and_then(|b| write_atomic(&path, &b)).is_err() {
                             failed(&path);
                         }
                     }
@@ -180,13 +200,17 @@ impl Writer {
     }
     /// An error here is one of the disk too: there was no thread to leave it to.
     pub fn write(&self, path: PathBuf, bytes: Vec<u8>, seal: Seal) -> std::io::Result<()> {
-        match self.0.send(Job::Write(path, bytes, seal)) {
-            Err(SendError(Job::Write(path, bytes, seal))) => write_atomic(&path, &seal(bytes)),
+        self.write_with(path, move || seal(bytes))
+    }
+    /// Prepare private settings on the same worker. No temporary file exists until protection succeeds.
+    pub fn write_with(&self, path: PathBuf, prepare: impl FnOnce() -> std::io::Result<Vec<u8>> + Send + 'static) -> std::io::Result<()> {
+        match self.0.send(Job::Write(path, Box::new(prepare))) {
+            Err(SendError(Job::Write(path, prepare))) => write_atomic(&path, &prepare()?),
             _ => Ok(()),
         }
     }
     pub fn save<T: Serialize>(&self, path: PathBuf, value: &T) -> std::io::Result<()> {
-        self.write(path, serde_json::to_vec_pretty(value)?, |b| b)
+        self.write(path, serde_json::to_vec_pretty(value)?, Ok)
     }
     /// Wait until everything is written. For the end of the program.
     pub fn finish(&self) {
@@ -294,7 +318,8 @@ pub fn forget(dir: &Path) {
     for f in ["crash.txt", "update.json", "timer.json"].map(|f| dir.join(f)).into_iter().chain(claude_files(dir).into_iter().map(|f| f.1)) {
         let _ = std::fs::remove_file(f);
     }
-    let _ = std::fs::remove_dir_all(dir.join("calendars"));
+    // The calendar worker removes its own caches. Leave any other files alone.
+    let _ = std::fs::remove_dir(dir.join("calendars"));
     // Only goes if nothing is left in it.
     let _ = std::fs::remove_dir(dir);
 }
@@ -310,7 +335,7 @@ mod tests {
         for n in 0..20 {
             w.save(dir.join("a.json"), &n).unwrap();
         }
-        w.write(dir.join("b.txt"), b"b".to_vec(), |b| [&b[..], b"!"].concat()).unwrap();
+        w.write(dir.join("b.txt"), b"b".to_vec(), |b| Ok([&b[..], b"!"].concat())).unwrap();
         w.finish();
         assert_eq!(load::<i32>(&dir.join("a.json")), 19);
         assert_eq!(read(&dir.join("b.txt")).as_deref(), Some("b!"));
@@ -327,10 +352,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
+    fn failed_protection_keeps_the_previous_file_even_without_a_worker() {
+        let p = std::env::temp_dir().join(format!("smooth-protect-{}", std::process::id()));
+        let (tx, rx) = channel();
+        let w = Writer::new(move |p| tx.send(p.to_owned()).unwrap());
+        std::fs::write(&p, b"last good").unwrap();
+        let fail: Seal = |_| Err(std::io::ErrorKind::PermissionDenied.into());
+        w.write(p.clone(), b"private".to_vec(), fail).unwrap();
+        w.finish();
+        assert_eq!(rx.try_recv(), Ok(p.clone()));
+        assert_eq!(std::fs::read(&p).unwrap(), b"last good");
+        let disconnected = Writer(channel().0);
+        assert!(disconnected.write(p.clone(), b"private".to_vec(), fail).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"last good");
+        std::fs::remove_file(p).unwrap();
+    }
+    #[test]
     fn what_nobody_can_open_is_put_aside() {
         let file = std::env::temp_dir().join(format!("smooth-sealed-{}.json", std::process::id()));
         std::fs::write(&file, "[1]").unwrap();
         assert_eq!(load_with::<Vec<i32>>(&file, |b| Ok([&b[..], b" "].concat())), [1]);
+        assert!(load_with::<Vec<i32>>(&file, |_| Err(std::io::ErrorKind::PermissionDenied.into())).is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), b"[1]");
         assert_eq!(load_with::<Vec<i32>>(&file, |_| Err(std::io::ErrorKind::InvalidData.into())), Vec::<i32>::new());
         let bad = file.with_extension("bad");
         assert_eq!((std::fs::read(&bad).unwrap(), file.exists()), (b"[1]".to_vec(), false));
@@ -354,7 +397,10 @@ mod tests {
         forget(&dir);
         let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         left.sort();
-        assert_eq!(left, ["config.toml", "todos.json"]);
+        assert_eq!(left, ["calendars", "config.toml", "todos.json"]);
+        assert_eq!(std::fs::read(dir.join("calendars/a.ics")).unwrap(), b"x");
+        std::fs::remove_file(dir.join("calendars/a.ics")).unwrap();
+        left.retain(|p| p != "calendars");
         left.iter().for_each(|f| std::fs::remove_file(dir.join(f)).unwrap());
         forget(&dir);
         assert!(!dir.exists(), "an empty folder is of no use to anyone");
@@ -438,12 +484,14 @@ mod tests {
         // A folder is in the way of the last step.
         assert!(write_atomic(&dir.join("folder"), b"x").is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing is left behind");
-        for (f, hours) in [("a.json.1.0.tmp", 2), ("b.json.2.0.tmp", 0)] {
+        let keep = ["other.tmp", "a.json.1.0.tmp", ".smooth-write.0.0.tmp", ".smooth-write.1.x.tmp", ".smooth-write.1.2.3.tmp", ".smooth-write.+1.2.tmp"];
+        for (f, hours) in [(".smooth-write.1.0.tmp", 2), (".smooth-write.2.0.tmp", 0)].into_iter().chain(keep.map(|f| (f, 2))) {
             let f = std::fs::File::create(dir.join(f)).unwrap();
             f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600)).unwrap();
         }
         tidy(&dir);
-        assert!(!dir.join("a.json.1.0.tmp").exists() && dir.join("b.json.2.0.tmp").exists() && p.exists());
+        assert!(!dir.join(".smooth-write.1.0.tmp").exists() && dir.join(".smooth-write.2.0.tmp").exists() && p.exists());
+        assert!(keep.iter().all(|name| dir.join(name).exists()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

@@ -6,8 +6,8 @@ import re
 import sys
 import urllib.request
 
-REPO = "https://github.com/fursonek/smooth"
-PICTURE = "https://raw.githubusercontent.com/fursonek/smooth/main/docs/images/dark.jpg"
+from release_info import version as release_version
+
 SIGNS = {"In short": "⭐", "New": "✨", "Better": "💫", "Fixed": "🔧"}
 # More than this many points of one kind are a wall of text; the rest is behind a button.
 MOST = 8
@@ -36,11 +36,16 @@ def sections(notes):
 
 
 def message(tag, notes):
-    version, page = tag.removeprefix("v"), f"{REPO}/releases/tag/{tag}"
+    version = release_version(tag)
+    repository = os.environ.get("GITHUB_REPOSITORY", "Kanggod9/smooth")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+", repository) or repository.split("/")[1] in {".", ".."}:
+        raise ValueError("Invalid GitHub repository")
+    page = f"https://github.com/{repository}/releases/tag/{tag}"
+    picture = f"https://raw.githubusercontent.com/{repository}/{tag}/docs/images/dark.jpg"
     text = lambda t: {"type": 10, "content": t}
     line = {"type": 14, "divider": True, "spacing": 1}
     parts = [
-        {"type": 12, "items": [{"media": {"url": PICTURE}, "description": "The bar, the home panel, quick settings and Start"}]},
+        {"type": 12, "items": [{"media": {"url": picture}, "description": "The bar, the home panel, quick settings and Start"}]},
         text(f"# 🎉 Smooth {version}\nAlready using it? The pill offers the new version by itself."),
     ]
     room = 3300

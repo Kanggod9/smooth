@@ -61,8 +61,9 @@ pub fn draw(ui: &mut Ui) {
     ui.text(&format!("{} {shown}", smooth_core::APP), rect(head.x, head.y + 1.0, head.w, 25.0), 19.0, 600, c.text);
     let sub = match (&u.stage, newer) {
         (_, true) => tr("You have {}").replace("{}", &own.to_string()),
-        (Stage::Looking, _) => tr("Looking for a new version…").into(),
-        _ => tr("This is the newest version").into(),
+        (Stage::Looking { .. }, _) => tr("Looking for a new version…").into(),
+        _ if u.current() => tr("This is the newest version").into(),
+        _ => String::new(),
     };
     ui.text(&sub, rect(head.x, head.y + 26.0, head.w, 18.0), 12.5, 400, c.dim);
 
@@ -115,6 +116,9 @@ pub fn draw(ui: &mut Ui) {
         last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { tr("Update now") }, Kind::Primary, Act::Update);
         last(tr("Not now"), Kind::Quiet, Act::Close);
     } else {
+        if matches!(u.stage, Stage::Failed(_)) {
+            last(tr("Look again"), Kind::Primary, Act::LookForUpdate);
+        }
         last(tr("Close"), Kind::Normal, Act::Close);
     }
 }

@@ -9,7 +9,7 @@ pub fn latest_url() -> String {
     format!("https://api.github.com/repos/{REPO}/releases/latest")
 }
 /// The file of a release that is the program, for this processor. Older copies know the first name only.
-const FILE: &str = if cfg!(target_arch = "aarch64") { "smooth-arm64.exe" } else { "smooth.exe" };
+pub const FILE: &str = if cfg!(target_arch = "aarch64") { "smooth-arm64.exe" } else { "smooth.exe" };
 /// Nothing this program has a reason to be bigger than.
 pub const LARGEST: u64 = 64 << 20;
 
@@ -50,38 +50,62 @@ pub struct Release {
     /// SHA-256 in small hexadecimal letters.
     pub sum: String,
     pub page: String,
+    /// Filled only after checking the publisher's signature.
+    pub signature: Vec<u8>,
 }
 
-/// The answer of `/repos/…/releases/latest`. A release that lacks anything needed to check the file is none.
-pub fn read(json: &str) -> Option<Release> {
-    let v: Value = serde_json::from_str(json).ok()?;
-    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    if ["draft", "prerelease"].iter().any(|k| v.get(k).and_then(Value::as_bool).unwrap_or(false)) {
-        return None;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Problem {
+    NoCompatibleRelease,
+    Rejected,
+}
+
+pub const SIGNATURE_SIZE: usize = 64;
+
+/// This exact UTF-8 message is also constructed by .github/Sign-Release.ps1.
+/// The signature covers the repository, processor, version, length and every byte of the executable.
+pub fn message(version: Version, size: u64, sum: &str) -> String {
+    format!("Smooth update v1\n{REPO}\n{FILE}\n{version}\n{size}\n{sum}\n")
+}
+
+/// Parse untrusted metadata. The caller must verify the detached signature before making an offer.
+pub fn read(json: &str) -> Result<Release, Problem> {
+    use Problem::*;
+    let v: Value = serde_json::from_str(json).map_err(|_| Rejected)?;
+    if ["draft", "prerelease"].iter().any(|k| v.get(k).and_then(Value::as_bool) != Some(false)) {
+        return Err(Rejected);
     }
-    // Fork tags can coexist with the upstream tags in a single checkout.
-    let tag = v.get("tag_name")?.as_str()?;
+    let tag = v["tag_name"].as_str().ok_or(Rejected)?;
     let number = tag.strip_prefix("fork-v").or_else(|| tag.strip_prefix('v')).unwrap_or(tag);
-    let version = Version::parse(number)?;
-    if version.to_string() != number {
-        return None;
-    }
-    let file = v.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(Value::as_str) == Some(FILE))?;
-    let digest = text(file, "digest").to_lowercase();
-    let r = Release {
-        version,
-        notes: notes(&text(&v, "body")),
-        url: text(file, "browser_download_url"),
-        size: file.get("size")?.as_u64()?,
-        sum: digest.strip_prefix("sha256:")?.into(),
-        page: text(&v, "html_url"),
-    };
+    let version = Version::parse(number).filter(|v| v.to_string() == number).ok_or(Rejected)?;
     let base = format!("https://github.com/{REPO}/releases");
-    let ours = r.page == format!("{base}/tag/{tag}") && r.url == format!("{base}/download/{tag}/{FILE}");
-    let whole = r.sum.len() == 64 && r.sum.bytes().all(|b| b.is_ascii_hexdigit()) && (1..=LARGEST).contains(&r.size);
-    (ours && whole).then_some(r)
+    let page = format!("{base}/tag/{tag}");
+    let url = format!("{base}/download/{tag}/{FILE}");
+    if v["html_url"].as_str() != Some(&page) {
+        return Err(Rejected);
+    }
+    let assets = v["assets"].as_array().ok_or(Rejected)?;
+    if assets.iter().any(|a| a["name"].as_str().is_none()) {
+        return Err(Rejected);
+    }
+    let one = |name: &str, missing: Problem| {
+        let mut matching = assets.iter().filter(|a| a["name"].as_str() == Some(name));
+        let asset = matching.next().ok_or(missing)?;
+        if matching.next().is_some() {
+            return Err(Rejected);
+        }
+        Ok(asset)
+    };
+    let file = one(FILE, NoCompatibleRelease)?;
+    let sig = one(&format!("{FILE}.sig"), Rejected)?;
+    let size = file["size"].as_u64().filter(|s| (1..=LARGEST).contains(s)).ok_or(Rejected)?;
+    let digest = file["digest"].as_str().ok_or(Rejected)?.to_ascii_lowercase();
+    let sum = digest.strip_prefix("sha256:").filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).ok_or(Rejected)?;
+    if file["browser_download_url"].as_str() != Some(&url) || sig["browser_download_url"] != format!("{url}.sig") || sig["size"].as_u64() != Some(SIGNATURE_SIZE as u64) {
+        return Err(Rejected);
+    }
+    Ok(Release { version, notes: notes(v["body"].as_str().unwrap_or_default()), url, size, sum: sum.into(), page, signature: vec![] })
 }
-
 /// The Markdown of a release as plain lines.
 fn notes(md: &str) -> Vec<Note> {
     let mut v: Vec<Note> = vec![];
@@ -167,7 +191,7 @@ impl Memory {
 mod tests {
     use super::*;
 
-    fn answer(change: impl Fn(&mut Value)) -> Option<Release> {
+    fn inspect(change: impl Fn(&mut Value)) -> Result<Release, Problem> {
         let mut v = serde_json::json!({
             "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/Kanggod9/smooth/releases/tag/v0.3.0",
             "body": "## New\r\n\r\n- **Updates** from the [program](https://x.y/z) itself,\r\n  with `notes`\r\n* Second\r\n\r\nThanks!\r\n",
@@ -175,10 +199,16 @@ mod tests {
                 "name": FILE, "size": 3000000, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
                 "url": "https://api.github.com/repos/Kanggod9/smooth/releases/assets/1",
                 "browser_download_url": format!("https://github.com/Kanggod9/smooth/releases/download/v0.3.0/{FILE}"),
+            }, {
+                "name": format!("{FILE}.sig"), "size": SIGNATURE_SIZE,
+                "browser_download_url": format!("https://github.com/Kanggod9/smooth/releases/download/v0.3.0/{FILE}.sig"),
             }],
         });
         change(&mut v);
         read(&v.to_string())
+    }
+    fn answer(change: impl Fn(&mut Value)) -> Option<Release> {
+        inspect(change).ok()
     }
 
     /// The program for the other kind of processor.
@@ -220,7 +250,30 @@ mod tests {
         assert_eq!(answer(|v| v["assets"][0]["size"] = (1u64 << 40).into()), None);
         assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = format!("https://github.com/Kanggod9/smooth-shell/releases/download/v0.3.0/{FILE}").into()), None);
         assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = format!("http://github.com/Kanggod9/smooth/releases/download/v0.3.0/{FILE}").into()), None);
-        assert_eq!(read(r#"{"message": "Not Found"}"#), None);
+        assert_eq!(read(r#"{"message": "Not Found"}"#), Err(Problem::Rejected));
+    }
+    #[test]
+    fn missing_architecture_is_distinct_from_invalid_metadata_and_missing_signatures() {
+        use Problem::*;
+        assert_eq!(inspect(|v| v["assets"] = serde_json::json!([])), Err(NoCompatibleRelease));
+        assert_eq!(inspect(|v| v["assets"] = Value::Null), Err(Rejected));
+        assert_eq!(inspect(|v| v["draft"] = "false".into()), Err(Rejected));
+        assert_eq!(inspect(|v| v["assets"][1]["name"] = "unsigned".into()), Err(Rejected));
+        assert_eq!(inspect(|v| v["assets"][1]["size"] = 63.into()), Err(Rejected));
+        assert_eq!(inspect(|v| v["assets"][1]["browser_download_url"] = "https://example.org/smooth.exe.sig".into()), Err(Rejected));
+        for i in 0..=1 {
+            assert_eq!(
+                inspect(|v| {
+                    let duplicate = v["assets"][i].clone();
+                    v["assets"].as_array_mut().unwrap().push(duplicate);
+                }),
+                Err(Rejected)
+            );
+        }
+    }
+    #[test]
+    fn signing_format_is_exact_and_architecture_specific() {
+        assert_eq!(message(Version(1, 2, 3), 99, "abcdef"), format!("Smooth update v1\nKanggod9/smooth\n{FILE}\n1.2.3\n99\nabcdef\n"));
     }
     #[test]
     fn update_checks_and_downloads_stay_in_the_fork() {
@@ -230,6 +283,7 @@ mod tests {
                 v["tag_name"] = tag.into();
                 v["html_url"] = format!("https://github.com/{page}/releases/tag/{tag}").into();
                 v["assets"][0]["browser_download_url"] = format!("https://github.com/{asset}/releases/download/{tag}/{file}").into();
+                v["assets"][1]["browser_download_url"] = format!("https://github.com/{asset}/releases/download/{tag}/{file}.sig").into();
             })
         };
         for tag in ["fork-v0.7.0", "v0.7.0", "0.7.0"] {

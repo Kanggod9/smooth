@@ -502,13 +502,45 @@ pub struct Update {
 pub enum Stage {
     #[default]
     Rest,
-    Looking,
+    Looking {
+        manual: bool,
+    },
     Fetching(f32),
     /// In place; this copy is about to end.
     Ready,
     Failed(String),
 }
 impl Update {
+    pub fn begin_check(&mut self, asked: bool) -> bool {
+        if self.busy() {
+            return false;
+        }
+        if let Stage::Looking { manual } = &mut self.stage {
+            *manual |= asked;
+            return false;
+        }
+        self.release = None;
+        self.looked = None;
+        self.stage = Stage::Looking { manual: asked };
+        true
+    }
+    pub fn checked(&mut self, answer: crate::update::Answer, now: i64) {
+        match answer {
+            crate::update::Answer::Newest(r) => {
+                self.release = Some(r);
+                self.looked = Some(now);
+                self.stage = Stage::Rest;
+            }
+            other => {
+                self.release = None;
+                self.looked = None;
+                self.stage = Stage::Failed(other.error().into());
+            }
+        }
+    }
+    pub fn current(&self) -> bool {
+        self.stage == Stage::Rest && self.looked.is_some() && self.release.as_ref().is_some_and(|r| r.version == Version::own())
+    }
     /// A version newer than this one.
     pub fn newer(&self) -> Option<&Release> {
         self.release.as_ref().filter(|r| r.version > Version::own())

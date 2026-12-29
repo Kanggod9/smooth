@@ -62,20 +62,41 @@ const SNIPPING: &str = "Microsoft.ScreenSketch_";
 const LARGE: usize = 12;
 
 /// What would stay forever: pictures whose list was lost, and files that were only half written.
-pub fn sweep(stash: &Stash) {
+pub fn sweep(stash: &Stash, link: &crate::jobs::Link) {
     // Nothing at all on the list can also mean that it could not be read this time.
     let names = (!stash.items.is_empty()).then(|| smooth_core::stash::names(&stash.items));
+    let pictures: Vec<_> = stash
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            StashKind::Image(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    let link = link.clone();
     util::thread("sweep", move || {
         smooth_core::store::tidy(&util::data_dir());
         let Some(names) = names else { return };
-        for p in smooth_core::stash::strays(&file("stash"), &names, &file("stash.bad"), std::time::SystemTime::now()) {
-            for f in std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()) {
-                if f.extension().is_some_and(|e| e == "png" || e == "tmp") {
-                    let _ = std::fs::remove_file(f);
-                }
+        if !vault::ordinary(&file("stash"), true) {
+            return;
+        }
+        for p in pictures {
+            if vault::ours(&p) && vault::protect_picture(std::path::Path::new(&p)).is_err() {
+                link.send(crate::jobs::Msg::PrivateSaveFailed);
             }
-            // A folder with anything else in it stays.
-            let _ = if p.is_dir() { std::fs::remove_dir(&p) } else { std::fs::remove_file(&p) };
+        }
+        for p in smooth_core::stash::strays(&file("stash"), &names, &file("stash.bad"), std::time::SystemTime::now()) {
+            if vault::ordinary(&p, true) {
+                smooth_core::store::tidy(&p);
+                for f in std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()) {
+                    if f.to_str().is_some_and(vault::ours) {
+                        let _ = std::fs::remove_file(f);
+                    }
+                }
+                let _ = std::fs::remove_dir(p);
+            } else if p.to_str().is_some_and(vault::ours) {
+                let _ = std::fs::remove_file(p);
+            }
         }
     });
 }
@@ -153,7 +174,7 @@ impl App {
         let ours = file("stash");
         for p in gone {
             let path = std::path::Path::new(&p);
-            if path.starts_with(&ours) {
+            if vault::ours(&p) {
                 let mut icons = self.st.icons.borrow_mut();
                 icons.remove(&format!("preview:{p}"));
                 icons.remove(&format!("{BIG}{p}"));
@@ -303,7 +324,7 @@ impl App {
             StashKind::Code { code, .. } => return clipboard::write_secret(self.link_host(), code),
             StashKind::Text(t) => Some(clipboard::Clip::Text(t.clone())),
             StashKind::Files(f) => {
-                Some(f.iter().inspect(|f| vault::lend(f)).filter(|f| std::path::Path::new(f).exists()).cloned().collect::<Vec<_>>()).filter(|f| !f.is_empty()).map(clipboard::Clip::Files)
+                f.iter().filter(|f| std::path::Path::new(f).exists()).map(|f| vault::lend(f)).collect::<std::io::Result<Vec<_>>>().ok().filter(|f| !f.is_empty()).map(clipboard::Clip::Files)
             }
             StashKind::Image(p) => vault::read(p).ok().map(clipboard::Clip::Png),
         };
@@ -466,8 +487,9 @@ impl App {
         self.close(false);
         self.drop_shot();
         util::thread("edit", move || {
-            vault::lend(&path);
-            apps::draw_on(&path);
+            if let Ok(copy) = vault::lend(&path) {
+                apps::draw_on(&copy);
+            }
         });
     }
 

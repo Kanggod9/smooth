@@ -63,17 +63,26 @@ The command names the texts that were cut.
 
 ## Making a release
 
-1. Write a section `## x.y.z` at the top of [CHANGELOG.md](CHANGELOG.md). It is the text of the release and what people read before they update.
-   Use headings, lists and plain sentences; the program shows nothing else.
-2. Set the same version in `Cargo.toml`, and run `cargo check` so that `Cargo.lock` follows.
-3. Merge the upstream changes with the tray fixes, test the result and push the tested commit to `Kanggod9/smooth`.
-   Verify that `smooth.exe --version` prints `Smooth x.y.z` and `smooth.exe --update-source` prints `Kanggod9/smooth`.
-4. Publish a stable GitHub release on that commit. Use `fork-vx.y.z` to keep the fork tag separate from upstream's
-   `vx.y.z`. Attach the x64 executable as `smooth.exe`, the ARM64 build as `smooth-arm64.exe` if available, and
-   `SHA256SUMS.txt`. Mark it as the latest release and verify the downloadable files.
+1. Put a section named `## x.y.z` first in [CHANGELOG.md](CHANGELOG.md). Set that version in `Cargo.toml`, update the local packages in `Cargo.lock`, and run the workspace and release tests.
+2. Push the tested commit to `Kanggod9/smooth`. Wait for CI. Tag that commit with `fork-vx.y.z` so it can coexist with upstream tags. The [release workflow](.github/workflows/release.yml) also recognizes `vx.y.z`.
+3. Check the Actions run and download its **draft** release into an empty folder. Confirm the tag and commit, verify the build attestations and SHA-256 hashes for each executable and test the binaries. The x64 file is `smooth.exe`. ARM64 uses `smooth-arm64.exe`.
+4. Sign the tested binaries on the publisher’s Windows account with [.github/Sign-Release.ps1](.github/Sign-Release.ps1). Keep the private key out of Actions. Supply the approved hash from the independently verified build.
+5. Attach each matching 64-byte `.sig` to the draft. Download the draft again, verify each file and signature and confirm `SHA256SUMS.txt` matches the executables. Publish it as the latest stable release only after those checks pass. With immutable releases, changing a published asset requires a new version.
+6. Verify the public downloads and run `smooth.exe --check-update` with a trusted build. Check the reported version and digest. A push to `main` alone never offers an update.
 
-The inherited [release workflow](.github/workflows/release.yml) triggers only for tags starting with `v`. Fork tags leave
-publication to the maintainer. A push to `main` alone does not offer an update. Smooth only offers a higher version from this fork.
+Run the following commands from a trusted checkout in PowerShell 7.2 or later. Replace the example version, paths, approved hash, and key name for your release.
+
+```powershell
+gh attestation verify .\out\draft\smooth.exe -R Kanggod9/smooth --signer-workflow Kanggod9/smooth/.github/workflows/release.yml
+.\.github\Sign-Release.ps1 -File .\out\draft\smooth.exe -Version 0.7.1 -KeyName $keyName -ExpectedSha256 $approvedHash
+.\.github\Sign-Release.ps1 -File .\out\draft\smooth.exe -Version 0.7.1
+```
+
+The signer uses a current-user ECDSA P-256 key in the Microsoft Software Key Storage Provider.
+The pin in [.github/update-key.hex](.github/update-key.hex) is its public CNG ECC blob in hexadecimal.
+Use a dedicated non-exportable signing key. Plan a key rotation while the old key is still available.
+Sign a transition build containing the next public key with the old key. If the old key is lost, existing installations need an independently verified manual update.
+The optional announcement helper derives its links from `GITHUB_REPOSITORY` and is run separately after publication.
 
 ## Reporting a problem
 

@@ -5,7 +5,7 @@
 
 This fork keeps the tray recovery and scrolling fixes when Smooth updates. Both manual and scheduled checks use
 [Kanggod9/smooth releases](https://github.com/Kanggod9/smooth/releases). **Settings → About** shows the repository.
-Run `smooth.exe --update-source` to check a downloaded build. It should print `Kanggod9/smooth`.
+Starting with 0.7.1, Smooth verifies a publisher signature before it runs an update. See [verification](#verifying-a-download) for a first installation.
 
 ![Dark theme: quick settings, home panel and Start above the bar](docs/images/dark.jpg)
 
@@ -178,26 +178,33 @@ smooth.exe --install    copies it to your programs, with a shortcut
 
 The last one is also a button under *Settings → General* while Smooth is not installed.
 
-The file is not signed, so Windows may warn about it the first time. To build it yourself, get [Rust](https://rustup.rs) and the
-Visual Studio C++ build tools, and run `cargo build --release`; the program is then in `target\release`.
+Smooth uses a separate update signature. The executable has no Windows Authenticode certificate, so Windows may still show an unknown publisher warning.
+To build it yourself, get [Rust](https://rustup.rs) and the Visual Studio C++ build tools, then run `cargo build --release --locked`.
+The program is in `target\release`.
 
-**If Microsoft Defender calls it a trojan**, first check that your file is the published one. In PowerShell, this should print the sum
-that the [fork release page](https://github.com/Kanggod9/smooth/releases) shows next to the file.
+### Verifying a download
 
+For a first install, download the executable and the matching `.sig` from the same release. Verify them **before** running the download.
+From a trusted checkout, use PowerShell 7.2 or later on Windows. Supply the release version and the path to the file you downloaded.
+
+```powershell
+.\.github\Sign-Release.ps1 -File "$HOME\Downloads\smooth.exe" -Version 0.7.1
 ```
-(Get-FileHash .\smooth.exe -Algorithm SHA256).Hash
-```
 
-If it differs, do not run the file. If it is the same, you have the published file, and Microsoft can look at it again: send it as
-a [suspected false alarm](https://www.microsoft.com/wdsi/filesubmission), with the name Defender gave. Names that end in `!ml` come from
-machine learning and not from a known virus, but only Microsoft can take the detection back. Please leave Defender switched on.
+The SHA-256 fingerprint of the public key bytes is `CD50A4A28B190A2070835156F107C067671DE054B13BF65BC4750B3BFEC9358E`.
+With a trusted copy of 0.7.1 or later on the same processor type, you can also run
+`smooth.exe --verify-update <downloaded-file> <version>`. It reads the file and its adjacent signature without launching either one.
 
-The first fork release is a local build with a SHA-256 checksum. For builds that carry a GitHub Actions attestation,
-use `gh attestation verify smooth.exe -R Kanggod9/smooth`.
+For builds with a GitHub Actions attestation, check the build origin with `gh attestation verify smooth.exe -R Kanggod9/smooth`.
+The earlier 0.7.0 release has only a checksum. Its updater can install 0.7.1 but cannot perform the new signature check.
+If verification fails or Defender flags the file, leave protection on and do not run it. You can [submit it to Microsoft for review](https://www.microsoft.com/wdsi/filesubmission).
+
+### Settings and updates
 
 `--quit` ends it, and `--uninstall` (or *Installed apps* in Windows) removes it, with everything it added elsewhere. Settings, to-dos and the rest live in
 `%LOCALAPPDATA%\Smooth`; `config.toml` can be edited by hand, and a change counts as soon as the file is saved. They are only deleted if you say so.
-*Settings → Privacy* writes the settings into a file for another PC, and reads them from one.
+*Settings → Privacy* can export and import settings. Private calendars and custom usage sources stay on the receiving PC when you import.
+They are omitted from exports. Add them separately on a new PC.
 
 Needs Windows 11, on x64 or ARM64. It is made on build 26300 and used on others.
 
@@ -236,10 +243,17 @@ else talks to the network only once you switch it on:
 | Lyrics | title and artist of each song you play, once, to [LRCLIB](https://lrclib.net) |
 | AI plan limits | the `https://` addresses you add, if any; Claude Code and Codex ask their own makers when you let Smooth start them |
 
-Login codes are found by looking at notifications on your computer, stay there, and are never written to the disk unless you
-pin one. The clipboard list, pictures included, is a folder on your computer and nothing else, encrypted for your Windows account; a picture
-you drag out or open is an ordinary file from then on. The list can be switched off, and
-leaves out what password managers mark as private, and text that looks like an access key. AI plan limits come from files T3 Code, the Claude app, Codex and, if you
+Windows protects clipboard history, saved pictures, calendar links, cached remote events and custom usage sources for your account.
+This also applies if you change the data directory with `SMOOTH_HOME`. Programs running as you can still access this data.
+Removing a calendar clears its downloaded cache. Your original local calendar stays where you put it.
+
+When another app needs a picture file, Smooth creates a temporary PNG in `%TEMP%\Smooth-shared-images`.
+It checks for expired copies after ten minutes and on later launches, and retries if the file is busy. Save edits elsewhere to keep them.
+Other apps can retain copies you share with them.
+
+Login codes from notifications stay on the computer and are only saved if you pin them.
+You can switch clipboard history off. It skips entries marked private and can filter text that looks like an access key.
+AI plan limits come from files T3 Code, the Claude app, Codex and, if you
 switch it on, Orca keep on your computer and from the status line of Claude Code, which you can connect and disconnect in the settings. If you allow it there, Smooth
 also starts Claude Code and Codex now and then, hidden, to ask them how much is left. They use their own sign-in; Smooth never signs in anywhere,
 and never reads the keys of another program. The pictures of people in notifications come from the list of notifications Windows keeps, which

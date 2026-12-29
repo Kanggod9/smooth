@@ -1483,8 +1483,12 @@ impl Config {
     pub fn text(&self) -> std::io::Result<String> {
         toml::to_string_pretty(self).map_err(std::io::Error::other)
     }
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        crate::store::write_atomic(path, self.text()?.as_bytes())
+    /// Exports travel between machines. Keep private addresses and file paths on this computer.
+    pub fn export(&self, path: &Path) -> std::io::Result<()> {
+        let mut copy = self.clone();
+        copy.feeds.calendars.clear();
+        copy.ai.sources.clear();
+        crate::store::write_atomic(path, copy.text()?.as_bytes())
     }
 }
 

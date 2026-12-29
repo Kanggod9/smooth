@@ -3,6 +3,26 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.1
+
+### Safer updates
+
+- Smooth checks a publisher signature before offering or starting an update. A missing release, a failed check and a verified current version now have different messages.
+- Both fork and standard release tags build a draft for review. The publisher signs each executable separately before the release is published.
+
+### Privacy and reliability
+
+- Clipboard history and pictures stay encrypted for your Windows account, even in a custom data folder. If Windows cannot protect a save, Smooth warns you and keeps the previous file.
+- Opening or dragging a saved picture creates a temporary copy. Use Save As to keep edits. The original stays encrypted.
+- Pictures that differ only in the last pixel are now stored separately. Smooth checks the contents before reusing a picture.
+- Calendar subscriptions, downloaded events and custom usage sources are protected locally. Settings exports leave out these private sources. Removing a subscription clears its cache.
+- Startup cleanup leaves other programs’ temporary files alone.
+
+### Installing this version
+
+Smooth 0.7.0 can still install this update. The new signature check starts with 0.7.1. For a first installation, see the verification steps in the README.
+If you use a custom data folder on multiple PCs, add private sources separately on each PC. Windows protects them and clipboard history for the account that saved them.
+
 ## 0.7.0
 
 Nearly all of this was proposed, sent in or reported by you: 773 pull requests and 563 issues were gone through for it. Most of what is new
