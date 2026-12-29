@@ -14,3 +14,29 @@ fn a_release_identifies_its_version_and_update_repository() {
     assert_eq!(ask("--version"), format!("Smooth {}", env!("CARGO_PKG_VERSION")));
     assert_eq!(ask("--update-source"), "Kanggod9/smooth");
 }
+
+#[test]
+fn offline_verification_rejects_missing_invalid_and_oversized_signatures() {
+    use smooth_core::release::{FILE, SIGNATURE_SIZE};
+    use std::fs;
+
+    let folder = std::env::temp_dir().join(format!("smooth-verify-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let candidate = folder.join(FILE);
+    let signature = folder.join(format!("{FILE}.sig"));
+    fs::write(&candidate, b"unsigned candidate").unwrap();
+    let reject = || {
+        let reply = Command::new(env!("CARGO_BIN_EXE_smooth")).arg("--verify-update").arg(&candidate).arg(env!("CARGO_PKG_VERSION")).output().unwrap();
+        assert_eq!(reply.status.code(), Some(1));
+        assert!(reply.stdout.is_empty());
+        assert!(String::from_utf8(reply.stderr).unwrap().contains("Release verification failed"));
+    };
+    reject();
+    for len in [SIGNATURE_SIZE - 1, SIGNATURE_SIZE, SIGNATURE_SIZE + 1] {
+        fs::write(&signature, vec![0; len]).unwrap();
+        reject();
+    }
+    fs::remove_file(signature).unwrap();
+    fs::remove_file(candidate).unwrap();
+    fs::remove_dir(folder).unwrap();
+}
