@@ -188,7 +188,7 @@ For a first install, download the executable and the matching `.sig` from the sa
 From a trusted checkout, use PowerShell 7.2 or later on Windows. Supply the release version and the path to the file you downloaded.
 
 ```powershell
-.\.github\Sign-Release.ps1 -File "$HOME\Downloads\smooth.exe" -Version 0.7.1
+.\.github\Sign-Release.ps1 -File "$HOME\Downloads\smooth.exe" -Version 0.7.2
 ```
 
 The SHA-256 fingerprint of the public key bytes is `CD50A4A28B190A2070835156F107C067671DE054B13BF65BC4750B3BFEC9358E`.

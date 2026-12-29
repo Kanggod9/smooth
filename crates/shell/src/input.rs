@@ -191,6 +191,9 @@ impl App {
             let at = self.screens[n].along(self.last);
             self.screens[n].touched(self.motion, at);
         }
+        if self.screens[n].bar.iter().any(|(i, _)| *i == Island::Disk) {
+            self.after(Tick::Stats, 0);
+        }
         self.after(Tick::Reveal, 30);
     }
     fn moved(&mut self, h: isize, sx: i32, sy: i32) {

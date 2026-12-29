@@ -68,7 +68,11 @@ pub enum Msg {
     Tray(os::tray::Event),
     Numbers(os::badges::Numbers),
     Windows(os::wins::Change),
-    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+    Stats {
+        now: os::stats::Stats,
+        top: Option<Vec<os::stats::Process>>,
+        disks_read: bool,
+    },
     Copied(Copied),
     /// Pictures dropped on the bar that were no files, and the text that came with them.
     Brought(Vec<Copied>, Option<String>),
@@ -363,7 +367,7 @@ pub fn stats(link: &Link) -> Sender<Option<os::stats::Ask>> {
                     None
                 }
             };
-            link.send(Msg::Stats(now, list));
+            link.send(Msg::Stats { now, top: list, disks_read: ask.disks });
         }
     });
     tx

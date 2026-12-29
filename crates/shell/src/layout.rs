@@ -688,6 +688,25 @@ mod tests {
         }
     }
     #[test]
+    fn free_space_keeps_its_place_while_the_first_read_is_pending() {
+        use smooth_core::config::Meters;
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1707.0, 960.0);
+        st.cfg.bar.edge = Edge::Top;
+        st.cfg.bar.order = vec![Island::Disk, Island::Memory, Island::Cpu, Island::Status, Island::Pill, Island::Apps, Island::Ai];
+        st.cfg.bar.disk = DiskShows::Free;
+        for form in [Meters::Full, Meters::Compact, Meters::Number] {
+            st.cfg.bar.meters = form;
+            st.stats.disks.clear();
+            let before = islands(&st, &sh, &mut ctx, None);
+            assert_eq!(before[0].0, Island::Disk);
+            for free in [175 << 30, (88 << 30) + (1 << 29), 0] {
+                st.stats.disks = vec![Disk { letter: 'C', free, total: 930 << 30, ..Default::default() }];
+                assert_eq!(islands(&st, &sh, &mut ctx, None), before, "{form:?} {free}");
+            }
+        }
+    }
+    #[test]
     fn a_full_load_moves_nothing() {
         let sh = shared();
         let (mut ctx, mut st) = screen(1920.0, 1080.0);
