@@ -2628,16 +2628,17 @@ impl App {
             let shot = panel.is_some() && self.panel() == Some(&What::Shot);
             // Nor does the pill, while it is pointed at.
             let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
+            let revealed = self.revealed == Some(id);
             let side = Side::of(Scene {
                 away,
-                revealed: self.revealed == Some(id),
+                revealed,
                 used: called || panel == Some(false) && !shot || panel.is_none() && menu,
                 middle: panel == Some(true) || cargo || s.card(&self.st).is_some() || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: pointed || shot || self.news(id, full),
             });
             if s.side != side {
                 let from = self.along(&self.screens[n]);
-                self.screens[n].step_aside(&self.st, self.motion, side, from);
+                self.screens[n].step_aside(&self.st, self.motion, side, from, revealed);
                 self.dirty |= topic::CLOCK;
             }
             if pointed {
