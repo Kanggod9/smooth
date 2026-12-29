@@ -359,12 +359,12 @@ fn needs_initial_space(bar: &Bar) -> bool {
 pub fn stats(link: &Link, bar: &Bar) -> Sender<Option<os::stats::Ask>> {
     let (tx, rx) = channel::<Option<os::stats::Ask>>();
     let link = link.clone();
-    let initial_space = needs_initial_space(bar);
+    let initial_drive = needs_initial_space(bar).then(|| bar.drive.clone());
     thread("stats", move || {
         // Use this worker so the first reading can never overtake a newer scan.
         // A hidden bar needs no open counters or polling after this one lookup.
-        if initial_space {
-            link.send(Msg::InitialDisks(os::stats::disks()));
+        if let Some(drive) = initial_drive {
+            link.send(Msg::InitialDisks(os::stats::initial_disks(&drive)));
         }
         let mut s = os::stats::Sampler::default();
         while let Ok(mut ask) = rx.recv() {
