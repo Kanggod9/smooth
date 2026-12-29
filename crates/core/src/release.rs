@@ -3,8 +3,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
-/// Where releases come from.
-pub const REPO: &str = "fursonek/smooth";
+/// The only source of updates for this build, also reported by `--update-source`.
+pub const REPO: &str = "Kanggod9/smooth";
+pub fn latest_url() -> String {
+    format!("https://api.github.com/repos/{REPO}/releases/latest")
+}
 /// The file of a release that is the program, for this processor. Older copies know the first name only.
 const FILE: &str = if cfg!(target_arch = "aarch64") { "smooth-arm64.exe" } else { "smooth.exe" };
 /// Nothing this program has a reason to be bigger than.
@@ -56,17 +59,25 @@ pub fn read(json: &str) -> Option<Release> {
     if ["draft", "prerelease"].iter().any(|k| v.get(k).and_then(Value::as_bool).unwrap_or(false)) {
         return None;
     }
-    let file = v.get("assets")?.as_array()?.iter().find(|a| text(a, "name") == FILE)?;
+    // Fork tags can coexist with the upstream tags in a single checkout.
+    let tag = v.get("tag_name")?.as_str()?;
+    let number = tag.strip_prefix("fork-v").or_else(|| tag.strip_prefix('v')).unwrap_or(tag);
+    let version = Version::parse(number)?;
+    if version.to_string() != number {
+        return None;
+    }
+    let file = v.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(Value::as_str) == Some(FILE))?;
     let digest = text(file, "digest").to_lowercase();
     let r = Release {
-        version: Version::parse(&text(&v, "tag_name"))?,
+        version,
         notes: notes(&text(&v, "body")),
         url: text(file, "browser_download_url"),
         size: file.get("size")?.as_u64()?,
         sum: digest.strip_prefix("sha256:")?.into(),
         page: text(&v, "html_url"),
     };
-    let ours = r.url.starts_with(&format!("https://github.com/{REPO}/releases/download/")) && r.page.starts_with(&format!("https://github.com/{REPO}/releases/"));
+    let base = format!("https://github.com/{REPO}/releases");
+    let ours = r.page == format!("{base}/tag/{tag}") && r.url == format!("{base}/download/{tag}/{FILE}");
     let whole = r.sum.len() == 64 && r.sum.bytes().all(|b| b.is_ascii_hexdigit()) && (1..=LARGEST).contains(&r.size);
     (ours && whole).then_some(r)
 }
@@ -114,6 +125,8 @@ fn plain(s: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Memory {
+    /// Notices from another repository must not suppress this fork's updates.
+    pub repo: String,
     /// The version that ran last.
     pub ran: String,
     /// The newest one the user was told about.
@@ -129,6 +142,11 @@ pub enum News {
 impl Memory {
     /// Called once at every start: is there something to say about the version now running?
     pub fn begin(&mut self, own: Version) -> Option<News> {
+        if self.repo != REPO {
+            self.repo = REPO.into();
+            self.told.clear();
+            self.failed.clear();
+        }
         let was = Version::parse(&std::mem::replace(&mut self.ran, own.to_string()));
         match std::mem::take(&mut self.failed) {
             f if !f.is_empty() => Some(News::Failed(f)),
@@ -151,12 +169,12 @@ mod tests {
 
     fn answer(change: impl Fn(&mut Value)) -> Option<Release> {
         let mut v = serde_json::json!({
-            "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/fursonek/smooth/releases/tag/v0.3.0",
+            "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/Kanggod9/smooth/releases/tag/v0.3.0",
             "body": "## New\r\n\r\n- **Updates** from the [program](https://x.y/z) itself,\r\n  with `notes`\r\n* Second\r\n\r\nThanks!\r\n",
             "assets": [{
                 "name": FILE, "size": 3000000, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
-                "url": "https://api.github.com/repos/fursonek/smooth/releases/assets/1",
-                "browser_download_url": "https://github.com/fursonek/smooth/releases/download/v0.3.0/smooth.exe",
+                "url": "https://api.github.com/repos/Kanggod9/smooth/releases/assets/1",
+                "browser_download_url": format!("https://github.com/Kanggod9/smooth/releases/download/v0.3.0/{FILE}"),
             }],
         });
         change(&mut v);
@@ -200,9 +218,43 @@ mod tests {
         assert_eq!(answer(|v| v["assets"][0]["digest"] = Value::Null), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = "sha256:12".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["size"] = (1u64 << 40).into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/fursonek/smooth-shell/releases/download/v0.3.0/smooth.exe".into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/fursonek/smooth/releases/download/v0.3.0/smooth.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = format!("https://github.com/Kanggod9/smooth-shell/releases/download/v0.3.0/{FILE}").into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = format!("http://github.com/Kanggod9/smooth/releases/download/v0.3.0/{FILE}").into()), None);
         assert_eq!(read(r#"{"message": "Not Found"}"#), None);
+    }
+    #[test]
+    fn update_checks_and_downloads_stay_in_the_fork() {
+        assert_eq!(latest_url(), "https://api.github.com/repos/Kanggod9/smooth/releases/latest");
+        let from = |page: &str, asset: &str, tag: &str, file: &str| {
+            answer(|v| {
+                v["tag_name"] = tag.into();
+                v["html_url"] = format!("https://github.com/{page}/releases/tag/{tag}").into();
+                v["assets"][0]["browser_download_url"] = format!("https://github.com/{asset}/releases/download/{tag}/{file}").into();
+            })
+        };
+        for tag in ["fork-v0.7.0", "v0.7.0", "0.7.0"] {
+            let r = from(REPO, REPO, tag, FILE).unwrap();
+            assert_eq!(r.version, Version(0, 7, 0));
+            assert_eq!(from(REPO, REPO, tag, OTHER), None);
+            for (page, asset) in [("fursonek/smooth", REPO), (REPO, "fursonek/smooth"), ("fursonek/smooth", "fursonek/smooth")] {
+                assert_eq!(from(page, asset, tag, FILE), None);
+            }
+        }
+        for tag in ["fork-v0.7.0-beta", "fork-vv0.7.0", "fork-v0.7.0/../v0.8.0", " v0.7.0"] {
+            assert_eq!(from(REPO, REPO, tag, FILE), None);
+        }
+        assert_eq!(answer(|v| v["tag_name"] = "fork-v0.3.0".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = format!("https://github.com/{REPO}/releases/download/v0.4.0/{FILE}").into()), None);
+        assert_eq!(answer(|v| v["draft"] = true.into()), None);
+    }
+    #[test]
+    fn switching_repositories_keeps_the_installed_version_and_resets_notices_once() {
+        let mut m: Memory = serde_json::from_str(r#"{"ran":"0.7.0","told":"1.0.0","failed":"0.9.0"}"#).unwrap();
+        assert_eq!(m.begin(Version(0, 7, 0)), None);
+        assert_eq!(m.repo, REPO);
+        assert!(m.tell(Version(0, 7, 1)));
+        assert_eq!(m.begin(Version(0, 7, 0)), None);
+        assert!(!m.tell(Version(0, 7, 1)));
     }
     #[test]
     fn told_once() {

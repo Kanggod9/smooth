@@ -37,5 +37,6 @@ fn use_own_manifest() {
     let Some(line) = lines.find(|s| *s == "*endfile:").and_then(|_| lines.next()).filter(|s| s.contains(DEFAULT)) else { return };
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("smooth.specs");
     fs::write(&path, format!("*endfile:\n{}\n\n", line.replace(DEFAULT, ""))).unwrap();
-    println!("cargo:rustc-link-arg-bin=smooth=-specs={}", path.display());
+    // The shell's integration tests link the same resources as the program.
+    println!("cargo:rustc-link-arg=-specs={}", path.display());
 }

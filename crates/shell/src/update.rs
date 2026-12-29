@@ -49,7 +49,7 @@ pub fn clean_beside(exe: &Path) {
 pub fn look(link: &Link) {
     let link = link.clone();
     thread("update", move || {
-        link.send(Msg::Release(match web::get(&format!("https://api.github.com/repos/{REPO}/releases/latest")) {
+        link.send(Msg::Release(match web::get(&release::latest_url()) {
             Ok(t) => release::read(&t).map_or(Answer::Nothing, Answer::Newest),
             Err(e) if web::missing(&e) => Answer::Nothing,
             Err(_) => Answer::Silence,
@@ -91,9 +91,14 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     };
     // A folder that belongs to administrators, for example.
     write().map_err(|e| format!("{} {e}", tr("Smooth cannot change its own file:")))?;
-    if says(&new).as_deref() != Some(&format!("{} {}", smooth_core::APP, r.version)) {
+    if says(&new, "--version").as_deref() != Some(&format!("{} {}", smooth_core::APP, r.version)) {
         let _ = std::fs::remove_file(&new);
         return Err(tr("The new version does not start on this computer").into());
+    }
+    // A stock executable attached to a fork release would switch future checks back to upstream.
+    if says(&new, "--update-source").as_deref() != Some(REPO) {
+        let _ = std::fs::remove_file(&new);
+        return Err(tr("What arrived is not what was published").into());
     }
     make_room(&old, Duration::from_secs(30));
     // Windows lets a program that is running be renamed, but not overwritten.
@@ -114,9 +119,9 @@ fn make_room(old: &Path, time: Duration) {
         std::thread::sleep(Duration::from_millis(200));
     }
 }
-/// What a program answers to `--version`, if it does so within a moment.
-fn says(exe: &Path) -> Option<String> {
-    let mut p = Command::new(exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn().ok()?;
+/// What a program answers to a build query, if it does so within a moment.
+fn says(exe: &Path, option: &str) -> Option<String> {
+    let mut p = Command::new(exe).arg(option).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn().ok()?;
     // Whoever looks for viruses wants to see a new program first, and may take a while.
     let end = wait(&mut p, Duration::from_secs(20));
     if end.is_none() {

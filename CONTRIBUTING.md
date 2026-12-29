@@ -66,10 +66,14 @@ The command names the texts that were cut.
 1. Write a section `## x.y.z` at the top of [CHANGELOG.md](CHANGELOG.md). It is the text of the release and what people read before they update.
    Use headings, lists and plain sentences; the program shows nothing else.
 2. Set the same version in `Cargo.toml`, and run `cargo check` so that `Cargo.lock` follows.
-3. Commit, then `git tag vx.y.z` and `git push origin main vx.y.z`.
+3. Merge the upstream changes with the tray fixes, test the result and push the tested commit to `Kanggod9/smooth`.
+   Verify that `smooth.exe --version` prints `Smooth x.y.z` and `smooth.exe --update-source` prints `Kanggod9/smooth`.
+4. Publish a stable GitHub release on that commit. Use `fork-vx.y.z` to keep the fork tag separate from upstream's
+   `vx.y.z`. Attach the x64 executable as `smooth.exe`, the ARM64 build as `smooth-arm64.exe` if available, and
+   `SHA256SUMS.txt`. Mark it as the latest release and verify the downloadable files.
 
-[The workflow](.github/workflows/release.yml) compares the three, tests, builds, publishes and tells the Discord server. Every copy of Smooth offers the new version within six hours,
-so try the build before the tag. To take a release back, delete it on GitHub and publish a higher number: nobody goes back to a lower one.
+The inherited [release workflow](.github/workflows/release.yml) triggers only for tags starting with `v`. Fork tags leave
+publication to the maintainer. A push to `main` alone does not offer an update. Smooth only offers a higher version from this fork.
 
 ## Reporting a problem
 
