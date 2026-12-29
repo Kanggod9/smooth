@@ -79,7 +79,7 @@ pub(crate) fn wic() -> Result<IWICImagingFactory> {
 pub(crate) const MOST_PIXELS: usize = 128 << 20;
 /// Room for so many pixels, or an error where the program would otherwise end.
 fn room(w: u32, h: u32) -> Result<Vec<u8>> {
-    let n = w as usize * h as usize;
+    let n = (w as usize).checked_mul(h as usize).ok_or(E_OUTOFMEMORY)?;
     let mut b = vec![];
     if n > MOST_PIXELS || b.try_reserve_exact(n * 4).is_err() {
         return Err(E_OUTOFMEMORY.into());
@@ -167,16 +167,16 @@ pub fn from_hbitmap(b: HBITMAP) -> Option<Pixels> {
         if GetObjectW(b.into(), size_of::<BITMAP>() as i32, Some(&mut m as *mut _ as _)) == 0 || m.bmWidth <= 0 || m.bmHeight == 0 {
             return None;
         }
-        let (w, h) = (m.bmWidth, m.bmHeight.abs());
+        let (w, h) = (m.bmWidth, m.bmHeight.checked_abs()?);
         let mut bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
             ..Default::default()
         };
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+        let mut bgra = room(w as u32, h as u32).ok()?;
         let dc = GetDC(None);
         let n = GetDIBits(dc, b, 0, h as u32, Some(bgra.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
         ReleaseDC(None, dc);
-        (n != 0).then_some(Pixels { w: w as u32, h: h as u32, bgra })
+        (n == h).then_some(Pixels { w: w as u32, h: h as u32, bgra })
     }
 }
 fn premultiply(p: &mut Pixels) {
@@ -187,24 +187,53 @@ fn premultiply(p: &mut Pixels) {
         }
     }
 }
+/// A monochrome HICON stores AND above XOR in a double-height mask. BGRA
+/// cannot invert a background, so give those pixels a visible foreground.
+fn monochrome(mut mask: Pixels) -> Option<Pixels> {
+    if mask.h < 2 || !mask.h.is_multiple_of(2) {
+        return None;
+    }
+    mask.h /= 2;
+    let half = mask.bgra.len() / 2;
+    let (and, xor) = mask.bgra.split_at_mut(half);
+    for (a, x) in and.as_chunks_mut::<4>().0.iter_mut().zip(xor.as_chunks::<4>().0) {
+        *a = if x[0] != 0 {
+            [255; 4]
+        } else if a[0] == 0 {
+            [0, 0, 0, 255]
+        } else {
+            [0; 4]
+        };
+    }
+    mask.bgra.truncate(half);
+    Some(mask)
+}
 pub fn from_hicon(icon: HICON) -> Option<Pixels> {
     unsafe {
         let mut i = ICONINFO::default();
         GetIconInfo(icon, &mut i).ok()?;
-        let color = (!i.hbmColor.is_invalid()).then(|| from_hbitmap(i.hbmColor)).flatten();
-        let mask = from_hbitmap(i.hbmMask);
-        let _ = DeleteObject(i.hbmColor.into());
+        let picture = if i.hbmColor.is_invalid() {
+            from_hbitmap(i.hbmMask).and_then(monochrome)
+        } else {
+            let color = from_hbitmap(i.hbmColor);
+            let _ = DeleteObject(i.hbmColor.into());
+            color.and_then(|mut p| {
+                if p.bgra.as_chunks::<4>().0.iter().all(|q| q[3] == 0) {
+                    // Only old icons without alpha need a separate mask.
+                    let mask = from_hbitmap(i.hbmMask)?;
+                    if (mask.w, mask.h) != (p.w, p.h) {
+                        return None;
+                    }
+                    for (q, m) in p.bgra.as_chunks_mut::<4>().0.iter_mut().zip(mask.bgra.as_chunks::<4>().0) {
+                        q[3] = if m[0] == 0 { 255 } else { 0 };
+                    }
+                }
+                premultiply(&mut p);
+                Some(p)
+            })
+        };
         let _ = DeleteObject(i.hbmMask.into());
-        let mut p = color?;
-        if p.bgra.as_chunks::<4>().0.iter().all(|q| q[3] == 0) {
-            // An old icon without alpha: the mask says what is transparent.
-            let m = mask?;
-            for (q, m) in p.bgra.as_chunks_mut::<4>().0.iter_mut().zip(m.bgra.as_chunks::<4>().0) {
-                q[3] = if m[0] == 0 { 255 } else { 0 };
-            }
-        }
-        premultiply(&mut p);
-        Some(p)
+        picture
     }
 }
 fn exchange(p: &Pixels) -> Pixels {
@@ -220,16 +249,16 @@ fn exchange(p: &Pixels) -> Pixels {
 }
 /// An icon drawn in black for a light taskbar, with light and dark exchanged; `None` for any other. Colours stay.
 pub fn for_dark(p: &Pixels) -> Option<Pixels> {
-    let (mut all, mut dark, mut light, mut seen) = (0u32, 0, 0, 0);
+    let (mut all, mut dark, mut light, mut seen) = (0u64, 0, 0, 0);
     for q in p.bgra.as_chunks::<4>().0 {
-        let (a, most, least) = (q[3] as u32, q[0].max(q[1]).max(q[2]) as u32, q[0].min(q[1]).min(q[2]) as u32);
+        let (a, most, least) = (q[3] as u64, q[0].max(q[1]).max(q[2]) as u64, q[0].min(q[1]).min(q[2]) as u64);
         all += a;
         dark += if most * 3 < a { a } else { 0 };
         light += if least * 5 > a * 3 { a } else { 0 };
         seen += if most * 5 > a * 2 { a } else { 0 };
     }
     // White on black can be seen already, and so can colours on a black tile. A tile fills most of the square.
-    let tile = all / 255 * 10 > p.w * p.h * 7 && seen * 20 > all;
+    let tile = all / 255 * 10 > p.w as u64 * p.h as u64 * 7 && seen * 20 > all;
     if dark * 2 < all || light * 10 > all || tile || all == 0 {
         return None;
     }
@@ -237,16 +266,16 @@ pub fn for_dark(p: &Pixels) -> Option<Pixels> {
 }
 /// An icon drawn in white for a dark taskbar, with light and dark exchanged; `None` for any other. Colours stay.
 pub fn for_light(p: &Pixels) -> Option<Pixels> {
-    let (mut all, mut dark, mut light, mut colored) = (0u32, 0, 0, 0);
+    let (mut all, mut dark, mut light, mut colored) = (0u64, 0, 0, 0);
     for q in p.bgra.as_chunks::<4>().0 {
-        let (a, most, least) = (q[3] as u32, q[0].max(q[1]).max(q[2]) as u32, q[0].min(q[1]).min(q[2]) as u32);
+        let (a, most, least) = (q[3] as u64, q[0].max(q[1]).max(q[2]) as u64, q[0].min(q[1]).min(q[2]) as u64);
         all += a;
         dark += if most * 3 < a { a } else { 0 };
         light += if least * 5 > a * 3 { a } else { 0 };
         colored += if (most - least) * 6 > a { a } else { 0 };
     }
     // Dark on white can be seen already, and so can colours on a white tile. A tile fills most of the square.
-    let tile = all / 255 * 10 > p.w * p.h * 7 && (dark + colored) * 20 > all;
+    let tile = all / 255 * 10 > p.w as u64 * p.h as u64 * 7 && (dark + colored) * 20 > all;
     if light * 2 < all || dark * 10 > all || colored * 5 > all * 2 || tile || all == 0 {
         return None;
     }
@@ -357,6 +386,29 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+    #[test]
+    fn monochrome_icons_have_a_picture_without_a_colour_bitmap() {
+        // All four AND/XOR combinations repeat from left to right.
+        let (and, xor) = ([0x33u8; 32], [0x55u8; 32]);
+        let p = unsafe {
+            let icon = CreateIcon(None, 16, 16, 1, 1, and.as_ptr(), xor.as_ptr()).unwrap();
+            let result = from_hicon(icon);
+            DestroyIcon(icon).unwrap();
+            result.unwrap()
+        };
+        assert_eq!((p.w, p.h), (16, 16));
+        let (black, white, clear) = ([0, 0, 0, 255], [255; 4], [0; 4]);
+        assert_eq!(&p.bgra.as_chunks::<4>().0[..4], &[black, white, clear, white]);
+    }
+    #[test]
+    fn theme_detection_handles_large_icons() {
+        let mut p = Pixels { w: 1024, h: 1024, bgra: vec![255; 1024 * 1024 * 4] };
+        assert!(for_dark(&p).is_none());
+        for pixel in p.bgra.as_chunks_mut::<4>().0 {
+            *pixel = [0, 0, 0, 255];
+        }
+        assert!(for_light(&p).is_none());
     }
     #[test]
     fn black_icons_turn_light_and_others_stay() {
