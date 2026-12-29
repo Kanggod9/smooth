@@ -365,9 +365,13 @@ ask each window at most five times per Explorer session. If a program removed an
 to be ready before asking that owner once more.
 
 Explorer may accept changes to an icon Smooth has never seen. Smooth keeps the fields together by GUID or by window and icon number,
-including when the picture and click callback arrive in separate messages. Both are needed to recover the icon. Smooth asks for the
-registration again if it missed the version that determines how to send clicks. A delete, a new registration,
-an owner going away or a new Explorer clears the incomplete record. An app that never sends its icon again can still be absent.
+including when the picture and click callback arrive in separate messages. Both are needed to recover the icon. Incomplete icons
+get the scheduled retries even if the same program has already registered a different icon. If the same picture and tooltip come
+back without a callback, Smooth reports the icon missing once. Programs such as Windows Security then send a full registration.
+Smooth also asks for the registration again if it missed the version that determines how to send clicks.
+
+Incomplete records belong to the Explorer window that accepted them. A timeout leaves them alone. A delete, a new registration,
+an owner going away or a new Explorer clears them. An app that never sends its icon again can still be absent.
 
 The grid behind the arrow scrolls by the same mechanism as other lists. Quick settings keeps the last row of controls in place and
 scrolls the tiles, then the controls and, when needed, the tray with them. A click follows the icon's identity if the list changes.

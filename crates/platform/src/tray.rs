@@ -279,51 +279,90 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
     }
 }
 
-/// Explorer already had the icon when we started. Its picture, callback and version can come in separate messages.
-/// Nothing reaches the panel until it can be drawn and clicked.
-#[derive(Default)]
-struct Missed(Vec<Icon>);
-impl Missed {
-    // Until there is a full registration, do not guess whether a numbered change left a GUID out.
-    fn find(&self, r: &Request) -> Option<usize> {
-        self.0.iter().position(|i| i.matches(r.named(), r.hwnd, r.uid))
-    }
+/// An icon that Explorer already knew about. Its picture, callback and version
+/// can arrive separately. Keep them off the panel until it can be drawn and clicked.
+struct Pending {
+    icon: Icon,
+    requested_add: bool,
+}
 
-    fn forget(&mut self, r: &Request) {
-        if let Some(i) = self.find(r) {
-            self.0.swap_remove(i);
+#[derive(Debug, PartialEq)]
+enum Update {
+    Forward,
+    Missing,
+    Unchanged,
+    Changed,
+}
+
+#[derive(Default)]
+struct Missed {
+    bar: isize,
+    pending: Vec<Pending>,
+}
+impl Missed {
+    // Explorer can change between two messages, before the next timer tick.
+    fn on_bar(&mut self, bar: isize) {
+        if self.bar != bar {
+            self.bar = bar;
+            self.pending.clear();
         }
     }
 
-    /// A MODIFY carries no callback version. Even with the full picture and
-    /// callback, ask for a new registration if we missed the SETVERSION.
-    fn recover(&mut self, r: &Request, image: impl Fn(isize) -> Option<Pixels>) -> (Option<Icon>, Option<isize>) {
-        let first = self.find(r).is_none();
-        let icon = self.collect(r, image);
-        let ask = match &icon {
-            Some(i) if i.version == 0 && !i.hidden => Some(i.hwnd),
-            None if first && r.hwnd != 0 => Some(r.hwnd),
-            _ => None,
-        };
-        (icon, ask)
-    }
-
-    fn collect(&mut self, r: &Request, image: impl Fn(isize) -> Option<Pixels>) -> Option<Icon> {
-        let at = match self.find(r) {
+    /// Apply the request to the live list or keep it with an incomplete registration.
+    /// Return how to answer the sender and, if needed, an owner to ask again.
+    fn receive(&mut self, icons: &mut Vec<Icon>, r: &Request, bar: isize, accepted: Option<bool>, image: impl Fn(isize) -> Option<Pixels>, removed: impl FnOnce(Icon)) -> (Update, Option<isize>) {
+        self.on_bar(bar);
+        let staged = self.pending.iter().position(|p| p.icon.matches(r.named(), r.hwnd, r.uid));
+        // A timeout says nothing about whether Explorer still has the icon.
+        if matches!(r.what, ADD | DELETE) || r.what == MODIFY && accepted == Some(false) {
+            if let Some(at) = staged {
+                self.pending.swap_remove(at);
+            }
+        }
+        // A numbered change with an exact match here must never fall back to
+        // a live GUID icon with the same window and number.
+        if staged.is_none() || r.what == ADD {
+            if let Some(changed) = apply(icons, r, &image, removed) {
+                return (if changed { Update::Changed } else { Update::Unchanged }, None);
+            }
+        }
+        if !matches!(r.what, MODIFY | SETVERSION) || accepted != Some(true) {
+            return (Update::Forward, None);
+        }
+        // Preserve Explorer's success so the sender can finish a series of changes.
+        let at = match staged {
             Some(i) => i,
-            None if r.hwnd == 0 => return None,
+            None if r.hwnd == 0 => return (Update::Forward, None),
             None => {
-                self.0.push(Icon::new(r));
-                self.0.len() - 1
+                self.pending.push(Pending { icon: Icon::new(r), requested_add: false });
+                self.pending.len() - 1
             }
         };
-        let icon = &mut self.0[at];
+        let pending = &mut self.pending[at];
+        let icon = &mut pending.icon;
         if r.what == SETVERSION {
             icon.version = r.version;
         } else {
-            icon.change(r, image);
+            let changed = icon.change(r, image);
+            // Some programs (including Windows Security) first try MODIFY and
+            // only send ADD if the icon is missing. Give split updates a chance
+            // to finish. Ask once when the same picture and tip come back
+            // without a callback, keeping the partial icon in either case.
+            let fields = NIF_ICON.0 | NIF_TIP.0;
+            let repeated = !changed && r.flags & fields == fields && r.hicon != 0 && icon.image.is_some();
+            if repeated && icon.callback == 0 && !icon.hidden && !pending.requested_add {
+                pending.requested_add = true;
+                return (Update::Missing, None);
+            }
         }
-        (icon.callback != 0 && icon.image.is_some()).then(|| self.0.swap_remove(at))
+        if icon.callback == 0 || icon.image.is_none() {
+            return (Update::Unchanged, staged.is_none().then_some(icon.hwnd));
+        }
+        // A MODIFY carries no callback version. Ask even for an initially
+        // hidden icon, as the owner may later show it with a state change alone.
+        let ask = (icon.version == 0).then_some(icon.hwnd);
+        icons.push(self.pending.swap_remove(at).icon);
+        (Update::Changed, ask)
     }
 }
 
@@ -413,13 +452,15 @@ impl Asked {
         more
     }
     /// `windows` are all there are; the others are forgotten.
-    fn missing(&mut self, windows: Vec<Owner>, icons: &[Icon], pid: impl Fn(isize) -> u32) -> Vec<isize> {
+    fn missing(&mut self, windows: Vec<Owner>, icons: &[Icon], pending: &[Pending], pid: impl Fn(isize) -> u32) -> Vec<isize> {
         let there: HashSet<_> = windows.iter().map(|w| (w.window, w.pid)).collect();
         self.0.retain(|key, _| there.contains(key));
         // Leave a working program alone: it might remove and add its icon again. A message-only window
         // can have an independent icon. A registration without a picture still needs another chance.
         let known: HashSet<_> = icons.iter().filter(|i| i.image.is_some() || i.hidden).map(|i| i.hwnd).collect();
-        let incomplete: HashSet<_> = icons.iter().filter(|i| i.image.is_none() && !i.hidden).map(|i| i.hwnd).collect();
+        // An accepted fragment is direct evidence of a missing icon, even
+        // when a sibling (or this same window) has already supplied another.
+        let incomplete: HashSet<_> = icons.iter().filter(|i| i.image.is_none()).chain(pending.iter().map(|p| &p.icon)).filter(|i| !i.hidden).map(|i| i.hwnd).collect();
         let programs: HashSet<_> = known.iter().copied().map(pid).collect();
         windows
             .into_iter()
@@ -488,14 +529,12 @@ fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         let _ = unsafe { PostMessageW(Some(h), m, w, l) };
         return LRESULT(0);
     }
-    pass(h, m, w, l)
+    pass(h, m, w, l).unwrap_or_default()
 }
-fn pass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+fn pass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     let mut out = 0usize;
-    unsafe {
-        SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 1500, Some(&mut out));
-    }
-    LRESULT(out as isize)
+    let sent = unsafe { SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 1500, Some(&mut out)) };
+    (sent.0 != 0).then_some(LRESULT(out as isize))
 }
 
 #[repr(C)]
@@ -687,7 +726,7 @@ unsafe extern "system" fn tasks_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
         let image = if l.0 != 0 && badges_wanted() { image::from_hicon(HICON(l.0 as _)) } else { None };
         badges(|all| put_badge(all, w.0 as isize, image));
     }
-    real_tasks().map_or(LRESULT(0), |real| pass(real, m, w, l))
+    real_tasks().and_then(|real| pass(real, m, w, l)).unwrap_or_default()
 }
 /// Change them, and tell if anything did.
 fn badges(change: impl FnOnce(&mut Badges) -> bool) {
@@ -761,41 +800,30 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         return LRESULT(at);
                     }
                 }
-                let through = if c.dwData == 0 { forward_appbar(w, c) } else { forward(m, w, l) };
                 if c.dwData != 1 || c.lpData.is_null() {
-                    return through;
+                    return if c.dwData == 0 { forward_appbar(w, c) } else { forward(m, w, l) };
                 }
+                let bar = explorer();
+                let through = bar.and_then(|h| pass(h, m, w, l));
+                let mut ok = through.unwrap_or_default();
                 let bytes = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
-                let Some(r) = parse(bytes) else { return through };
-                let mut ok = through;
+                let Some(r) = parse(bytes) else { return ok };
                 let mut events = vec![];
                 let mut ask = vec![];
                 HOST.with_borrow_mut(|host| {
                     let Some(host) = host else { return };
                     let image = |i| image::from_hicon(HICON(i as _));
-                    if matches!(r.what, ADD | DELETE) || r.what == MODIFY && through.0 == 0 {
-                        host.missed.forget(&r);
+                    let (result, owner) = host.missed.receive(&mut host.icons, &r, bar.map_or(0, id), through.map(|v| v.0 != 0), image, |i| host.restart.remember(&i, window_pid));
+                    ok = match result {
+                        Update::Forward => ok,
+                        Update::Missing => LRESULT(0),
+                        Update::Unchanged | Update::Changed => LRESULT(1),
+                    };
+                    if result == Update::Changed {
+                        events.push((host.post.clone(), Event::Icons(host.icons.clone())));
                     }
-                    match apply(&mut host.icons, &r, image, |i| host.restart.remember(&i, window_pid)) {
-                        Some(changed) => {
-                            ok = LRESULT(1);
-                            if changed {
-                                events.push((host.post.clone(), Event::Icons(host.icons.clone())));
-                            }
-                        }
-                        // Preserve Explorer's success so programs can finish a series of changes.
-                        // Until then ask for the whole icon as well.
-                        None if matches!(r.what, MODIFY | SETVERSION) && through.0 != 0 => {
-                            let (icon, owner) = host.missed.recover(&r, image);
-                            if let Some(icon) = icon {
-                                host.icons.push(icon);
-                                events.push((host.post.clone(), Event::Icons(host.icons.clone())));
-                            }
-                            if let Some(h) = owner.filter(|&h| host.asked.again(h, window_pid(h))) {
-                                ask.push(h);
-                            }
-                        }
-                        None => {}
+                    if let Some(h) = owner.filter(|&h| host.asked.again(h, window_pid(h))) {
+                        ask.push(h);
                     }
                     if r.what <= MODIFY && r.flags & NIF_INFO.0 != 0 && !r.info.is_empty() {
                         let icon = host.icons.iter().find(|i| i.matches(r.named(), r.hwnd, r.uid)).cloned();
@@ -822,7 +850,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     let host = host.as_mut()?;
                     host.calls += 1;
                     next_call(h, host.calls);
-                    Some(host.asked.missing(windows, &host.icons, window_pid))
+                    Some(host.asked.missing(windows, &host.icons, &host.missed.pending, window_pid))
                 });
                 call(ask.unwrap_or_default());
                 LRESULT(0)
@@ -855,17 +883,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     let restart = bar != host.restart.bar;
                     if restart {
                         host.asked = Asked::default();
-                        host.missed = Missed::default();
                         host.calls = 0;
-                    } else {
-                        host.missed.0.retain(|i| crate::wins::exists(i.hwnd));
                     }
+                    host.missed.on_bar(bar);
+                    host.missed.pending.retain(|p| crate::wins::exists(p.icon.hwnd));
                     if front && (host.behind || restart && bar != 0) {
                         next_call(h, host.calls);
                     }
                     ask = host.restart.tick(bar, front, &host.icons, window_pid);
                     if let Some(windows) = windows {
-                        let more = host.asked.missing(windows, &host.icons, window_pid);
+                        let more = host.asked.missing(windows, &host.icons, &host.missed.pending, window_pid);
                         ask.extend(more.into_iter().filter(|w| !ask.contains(w)).collect::<Vec<_>>());
                     }
                     host.behind = !front;
@@ -1006,13 +1033,19 @@ fn launch(post: Post<Event>) {
         let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
         // Reach message-only owners on the first pass too, before anyone opens the panel.
         let windows = owners(false);
-        let ask = HOST.with_borrow_mut(|host| host.as_mut().map(|host| host.asked.missing(windows, &host.icons, window_pid)));
+        let ask = HOST.with_borrow_mut(|host| host.as_mut().map(|host| host.asked.missing(windows, &host.icons, &host.missed.pending, window_pid)));
         call(ask.unwrap_or_default());
         // And for their badges. Some set them again when they hear of a new button, others wait until theirs changes.
         let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarButtonCreated")), WPARAM(0), LPARAM(0));
         next_call(h, 0);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+            // A full message queue may have rejected WM_CLOSE. Any queued
+            // message (or the next timer tick) also gives us a chance to stop.
+            if matches!(*SESSION.lock().unwrap(), Session::Stopping(_)) {
+                let _ = DestroyWindow(h);
+                break;
+            }
             DispatchMessageW(&m);
         }
         if let Some(t) = tasks {
@@ -1207,7 +1240,9 @@ mod tests {
     fn a_change_that_says_everything_brings_the_icon() {
         let go = |flags| {
             let r = Request { hicon: 1, ..parse(&wire(MODIFY, 7, flags, "x")).unwrap() };
-            Missed::default().collect(&r, picture)
+            let mut icons = vec![];
+            Missed::default().receive(&mut icons, &r, 10, Some(true), picture, drop);
+            icons.pop()
         };
         assert!(go(NIF_TIP.0 | NIF_MESSAGE.0).is_none(), "no picture");
         assert!(go(NIF_TIP.0 | NIF_ICON.0).is_none(), "nobody to tell about clicks");
@@ -1222,59 +1257,157 @@ mod tests {
     }
     #[test]
     fn an_earlier_icon_may_send_its_picture_and_callback_separately() {
-        let mut missed = Missed::default();
+        let (mut missed, mut live) = (Missed::default(), vec![]);
         let mut change = |flags| {
             let r = Request { hicon: 5, ..parse(&wire(MODIFY, 7, flags, "chat")).unwrap() };
-            missed.collect(&r, picture)
+            missed.receive(&mut live, &r, 10, Some(true), picture, drop)
         };
-        assert!(change(NIF_TIP.0).is_none());
-        assert!(change(NIF_ICON.0).is_none());
-        let icon = change(NIF_MESSAGE.0).unwrap();
+        assert_eq!(change(NIF_TIP.0), (Update::Unchanged, Some(-256)));
+        assert_eq!(change(NIF_ICON.0), (Update::Unchanged, None));
+        assert_eq!(change(NIF_MESSAGE.0), (Update::Changed, Some(-256)));
+        let icon = &live[0];
         assert!(icon.available());
         assert_eq!((icon.tip.as_str(), icon.callback), ("chat", 1234));
-        assert!(missed.0.is_empty());
+        assert!(missed.pending.is_empty());
+    }
+    #[test]
+    fn a_modify_first_program_gets_one_chance_to_add_the_whole_icon() {
+        let flags = NIF_ICON.0 | NIF_TIP.0 | NIF_GUID.0 | NIF_STATE.0 | NIF_SHOWTIP.0;
+        let r = Request { hicon: 1, guid: 17, callback: 0, ..parse(&wire(MODIFY, 100, flags, "status")).unwrap() };
+        for what in [ADD, MODIFY] {
+            let (mut missed, mut live) = (Missed::default(), vec![]);
+            let mut receive = |r: &Request| missed.receive(&mut live, r, 10, Some(true), picture, drop);
+            assert_eq!(receive(&r), (Update::Unchanged, Some(r.hwnd)));
+            assert_eq!(receive(&r), (Update::Missing, None));
+            assert_eq!(receive(&r), (Update::Unchanged, None), "no loop if ADD never comes");
+            // The program can either re-add the whole thing or finish sending the fields separately.
+            let flags = NIF_MESSAGE.0 | if what == ADD { flags } else { NIF_GUID.0 };
+            assert_eq!(receive(&Request { what, flags, callback: 5678, ..r.clone() }).0, Update::Changed);
+            receive(&Request { what: SETVERSION, version: 4, ..r.clone() });
+            assert_eq!(live.len(), 1);
+            assert_eq!((live[0].callback, live[0].version), (5678, 4));
+            assert!(live[0].available() && missed.pending.is_empty());
+        }
+    }
+    #[test]
+    fn separate_fields_and_changing_images_keep_explorers_success() {
+        let (mut missed, mut live) = (Missed::default(), vec![]);
+        let r = Request { hicon: 1, ..parse(&wire(MODIFY, 7, NIF_ICON.0 | NIF_TIP.0, "status")).unwrap() };
+        let mut receive = |r: &Request| missed.receive(&mut live, r, 10, Some(true), picture, drop).0;
+        for hicon in [1, 2, 3] {
+            assert_eq!(receive(&Request { hicon, ..r.clone() }), Update::Unchanged);
+        }
+        for flags in [NIF_ICON.0, NIF_ICON.0, NIF_TIP.0, NIF_TIP.0] {
+            assert_eq!(receive(&Request { flags, ..r.clone() }), Update::Unchanged);
+        }
+        assert_eq!(receive(&Request { flags: NIF_MESSAGE.0, ..r }), Update::Changed);
+        assert!(live[0].available());
     }
     #[test]
     fn recovering_a_picture_does_not_tell_us_the_click_version() {
         let r = Request { hicon: 5, ..parse(&wire(MODIFY, 7, NIF_ICON.0 | NIF_MESSAGE.0, "chat")).unwrap() };
-        let mut missed = Missed::default();
-        let (icon, ask) = missed.recover(&r, picture);
-        assert_eq!(ask, Some(r.hwnd));
-        assert_eq!(icon.unwrap().version, 0);
+        let (mut missed, mut live) = (Missed::default(), vec![]);
+        assert_eq!(missed.receive(&mut live, &r, 10, Some(true), picture, drop), (Update::Changed, Some(r.hwnd)));
+        assert_eq!(live.pop().unwrap().version, 0);
         let version = Request { what: SETVERSION, version: 4, ..r.clone() };
-        assert_eq!(missed.recover(&version, picture), (None, Some(r.hwnd)));
-        let (icon, ask) = missed.recover(&r, picture);
-        assert_eq!(ask, None);
-        assert_eq!(icon.unwrap().version, 4);
+        assert_eq!(missed.receive(&mut live, &version, 10, Some(true), picture, drop), (Update::Unchanged, Some(r.hwnd)));
+        assert_eq!(missed.receive(&mut live, &r, 10, Some(true), picture, drop), (Update::Changed, None));
+        assert_eq!(live[0].version, 4);
     }
     #[test]
     fn recovery_keeps_each_icon_separate_and_respects_its_state() {
-        let mut missed = Missed::default();
+        let (mut missed, mut live) = (Missed::default(), vec![]);
+        let mut receive = |r: &Request| missed.receive(&mut live, r, 10, Some(true), picture, drop).0;
         let step = |flags| Request { hicon: 9, ..parse(&wire(MODIFY, 7, flags, "")).unwrap() };
         let by_guid = |flags| Request { guid: 17, ..step(flags | NIF_GUID.0) };
         let hidden = Request { mask: NIS_HIDDEN.0, state: NIS_HIDDEN.0, ..by_guid(NIF_STATE.0 | NIF_MESSAGE.0) };
-        assert!(missed.collect(&hidden, picture).is_none());
-        assert!(missed.collect(&step(NIF_ICON.0), picture).is_none());
+        assert_eq!(receive(&hidden), Update::Unchanged);
+        assert_eq!(receive(&step(NIF_ICON.0)), Update::Unchanged);
         let version = Request { what: SETVERSION, version: 4, ..by_guid(0) };
-        assert!(missed.collect(&version, picture).is_none());
-        let icon = missed.collect(&Request { hwnd: 0, ..by_guid(NIF_ICON.0) }, picture).unwrap();
+        assert_eq!(receive(&version), Update::Unchanged);
+        assert_eq!(receive(&Request { hwnd: 0, ..by_guid(NIF_ICON.0) }), Update::Changed);
+        assert_eq!(receive(&step(NIF_MESSAGE.0)), Update::Changed);
+        let icon = &live[0];
         assert_eq!((icon.version, icon.hwnd, icon.guid), (4, -256, 17));
         assert!(icon.hidden && !icon.available());
-        let numbered = missed.collect(&step(NIF_MESSAGE.0), picture).unwrap();
+        let numbered = &live[1];
         assert!(numbered.available() && numbered.guid == 0);
     }
     #[test]
-    fn a_deleted_icon_does_not_lend_its_picture_to_the_next_one() {
-        let mut missed = Missed::default();
+    fn a_staged_number_takes_precedence_over_an_omitted_guid() {
+        for what in [MODIFY, DELETE] {
+            let (mut missed, mut live) = (Missed::default(), vec![]);
+            let numbered = Request { hicon: 1, ..parse(&wire(MODIFY, 7, NIF_ICON.0, "")).unwrap() };
+            let named = Request { guid: 17, callback: 5678, flags: NIF_GUID.0 | NIF_ICON.0 | NIF_MESSAGE.0, ..numbered.clone() };
+            let mut receive = |r: &Request| missed.receive(&mut live, r, 10, Some(true), picture, drop);
+            receive(&numbered);
+            receive(&named);
+            receive(&Request { what: SETVERSION, version: 4, ..numbered.clone() });
+            receive(&Request { what, flags: NIF_MESSAGE.0, ..numbered });
+            assert!(missed.pending.is_empty());
+            assert_eq!(live.len(), if what == DELETE { 1 } else { 2 });
+            assert_eq!((live[0].guid, live[0].callback, live[0].version), (17, 5678, 0));
+            if what == MODIFY {
+                assert_eq!((live[1].guid, live[1].callback, live[1].version), (0, 1234, 4));
+            }
+        }
+    }
+    #[test]
+    fn only_fragments_from_the_same_explorer_belong_together() {
+        let (mut missed, mut live) = (Missed::default(), vec![]);
         let r = Request { hicon: 1, ..parse(&wire(MODIFY, 7, NIF_ICON.0, "")).unwrap() };
-        assert!(missed.collect(&r, picture).is_none());
-        missed.forget(&Request { what: DELETE, ..r.clone() });
-        assert!(missed.collect(&Request { flags: NIF_MESSAGE.0, ..r.clone() }, picture).is_none());
-        assert!(missed.collect(&r, |_| None).is_none(), "the handle could not be read");
-        assert!(missed.collect(&Request { hicon: 0, ..r.clone() }, picture).is_none());
-        assert!(missed.collect(&r, picture).unwrap().available());
-        assert!(missed.collect(&Request { hwnd: 0, ..r }, picture).is_none());
-        assert!(missed.0.is_empty());
+        let message = Request { flags: NIF_MESSAGE.0, ..r.clone() };
+        missed.receive(&mut live, &r, 10, Some(true), picture, drop);
+        // The new Explorer accepts a callback before the timer notices the change.
+        missed.receive(&mut live, &message, 11, Some(true), picture, drop);
+        assert!(live.is_empty());
+        missed.on_bar(11);
+        missed.receive(&mut live, &Request { hicon: 2, ..r }, 11, Some(true), picture, drop);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].image.as_deref(), picture(2).as_ref());
+    }
+    #[test]
+    fn a_timeout_does_not_reject_a_pending_icon() {
+        let r = Request { hicon: 1, ..parse(&wire(MODIFY, 7, NIF_ICON.0, "")).unwrap() };
+        for (reply, expected) in [(None, 1), (Some(false), 0)] {
+            let (mut missed, mut live) = (Missed::default(), vec![]);
+            missed.receive(&mut live, &r, 10, Some(true), picture, drop);
+            let message = Request { flags: NIF_MESSAGE.0, ..r.clone() };
+            assert_eq!(missed.receive(&mut live, &message, 10, reply, picture, drop), (Update::Forward, None));
+            assert!(live.is_empty());
+            missed.receive(&mut live, &message, 10, Some(true), picture, drop);
+            assert_eq!(live.len(), expected);
+        }
+    }
+    #[test]
+    fn an_initially_hidden_icon_needs_its_click_version_when_shown() {
+        let (mut missed, mut live) = (Missed::default(), vec![]);
+        let flags = NIF_ICON.0 | NIF_MESSAGE.0 | NIF_STATE.0;
+        let r = Request { hicon: 1, mask: NIS_HIDDEN.0, state: NIS_HIDDEN.0, ..parse(&wire(MODIFY, 7, flags, "")).unwrap() };
+        assert_eq!(missed.receive(&mut live, &r, 10, Some(true), picture, drop), (Update::Changed, Some(r.hwnd)));
+        assert!(!live[0].available());
+        let version = Request { what: SETVERSION, version: 4, ..r.clone() };
+        missed.receive(&mut live, &version, 10, Some(true), picture, drop);
+        let show = Request { state: 0, flags: NIF_STATE.0, ..r };
+        missed.receive(&mut live, &show, 10, Some(true), picture, drop);
+        assert!(live[0].available());
+        assert_eq!(live[0].version, 4);
+    }
+    #[test]
+    fn a_deleted_icon_does_not_lend_its_picture_to_the_next_one() {
+        let (mut missed, mut live) = (Missed::default(), vec![]);
+        let mut receive = |r: &Request, decode: fn(isize) -> Option<Pixels>| missed.receive(&mut live, r, 10, Some(true), decode, drop).0;
+        let r = Request { hicon: 1, ..parse(&wire(MODIFY, 7, NIF_ICON.0, "")).unwrap() };
+        assert_eq!(receive(&r, picture), Update::Unchanged);
+        receive(&Request { what: DELETE, ..r.clone() }, picture);
+        assert_eq!(receive(&Request { flags: NIF_MESSAGE.0, ..r.clone() }, picture), Update::Unchanged);
+        assert_eq!(receive(&r, |_| None), Update::Unchanged, "the handle could not be read");
+        assert_eq!(receive(&Request { hicon: 0, ..r.clone() }, picture), Update::Unchanged);
+        assert_eq!(receive(&r, picture), Update::Changed);
+        assert_eq!(receive(&Request { hwnd: 0, ..r }, picture), Update::Forward);
+        assert_eq!(live.len(), 1);
+        assert!(live[0].available());
+        assert!(missed.pending.is_empty());
     }
     #[test]
     fn a_click_is_told_in_the_way_that_was_asked_for() {
@@ -1365,17 +1498,27 @@ mod tests {
         };
         let windows = || (1..=5).map(|window| Owner { window, pid: owner(window), message_only: false }).collect();
         let icon = Icon { hwnd: 2, image: picture(1).map(Arc::new), ..Default::default() };
-        assert_eq!(Asked::default().missing(windows(), &[icon], owner), [3, 4]);
-        assert_eq!(Asked::default().missing(windows(), &[], owner), [1, 2, 3, 4]);
+        assert_eq!(Asked::default().missing(windows(), &[icon], &[], owner), [3, 4]);
+        assert_eq!(Asked::default().missing(windows(), &[], &[], owner), [1, 2, 3, 4]);
+    }
+    #[test]
+    fn a_slow_second_icon_still_gets_the_scheduled_retries() {
+        let mut asked = Asked::default();
+        let windows = || (1..=3).map(|window| Owner { window, pid: 7, message_only: false }).collect();
+        let icon = |hwnd, uid| Icon { hwnd, uid, image: picture(1).map(Arc::new), ..Default::default() };
+        let live = [icon(1, 1)];
+        let pending = [icon(1, 2), icon(2, 3), Icon { hidden: true, ..icon(3, 4) }].map(|icon| Pending { icon, requested_add: false });
+        assert_eq!(asked.missing(windows(), &live, &pending, |_| 7), [1, 2]);
+        assert!(asked.missing(windows(), &live, &[], |_| 7).is_empty());
     }
     #[test]
     fn a_registration_without_a_picture_does_not_stop_recovery() {
         let icon = Icon { hwnd: 42, ..Default::default() };
         let windows = vec![Owner { window: 42, pid: 7, message_only: false }];
-        assert_eq!(Asked::default().missing(windows.clone(), std::slice::from_ref(&icon), |_| 7), [42]);
+        assert_eq!(Asked::default().missing(windows.clone(), std::slice::from_ref(&icon), &[], |_| 7), [42]);
         let other = Icon { hwnd: 9, image: picture(1).map(Arc::new), ..Default::default() };
-        assert_eq!(Asked::default().missing(windows.clone(), &[other, icon.clone()], |_| 7), [42]);
-        assert!(Asked::default().missing(windows, &[Icon { hidden: true, ..icon }], |_| 7).is_empty());
+        assert_eq!(Asked::default().missing(windows.clone(), &[other, icon.clone()], &[], |_| 7), [42]);
+        assert!(Asked::default().missing(windows, &[Icon { hidden: true, ..icon }], &[], |_| 7).is_empty());
     }
     #[test]
     fn ask_a_message_only_window_even_when_its_program_has_another_icon() {
@@ -1384,9 +1527,9 @@ mod tests {
         let second = Owner { window: 2, message_only: true, ..first };
         let icon = Icon { hwnd: 1, image: picture(1).map(Arc::new), ..Default::default() };
         let mut icons = vec![icon.clone()];
-        assert_eq!(asked.missing(vec![first, second], &icons, |_| 7), [2]);
+        assert_eq!(asked.missing(vec![first, second], &icons, &[], |_| 7), [2]);
         icons.push(Icon { hwnd: 2, ..icon });
-        assert!(asked.missing(vec![first, second], &icons, |_| 7).is_empty());
+        assert!(asked.missing(vec![first, second], &icons, &[], |_| 7).is_empty());
     }
     #[test]
     fn nobody_is_asked_for_an_icon_forever() {
@@ -1394,12 +1537,12 @@ mod tests {
         let owner = |h| h as u32 + 1_000_000;
         let window = |window| Owner { window, pid: owner(window), message_only: false };
         for _ in 0..TRIES {
-            assert_eq!(asked.missing(vec![window(1), window(2)], &[], owner), [1, 2]);
+            assert_eq!(asked.missing(vec![window(1), window(2)], &[], &[], owner), [1, 2]);
         }
-        assert!(asked.missing(vec![window(1), window(2)], &[], owner).is_empty());
-        assert_eq!(asked.missing(vec![window(2), window(3)], &[], owner), [3], "a program that has just started");
-        assert_eq!(asked.missing(vec![window(1), window(2)], &[], owner), [1], "another window by the same name");
-        assert_eq!(asked.missing(vec![Owner { pid: 99, ..window(2) }], &[], owner), [2], "the handle was reused");
+        assert!(asked.missing(vec![window(1), window(2)], &[], &[], owner).is_empty());
+        assert_eq!(asked.missing(vec![window(2), window(3)], &[], &[], owner), [3], "a program that has just started");
+        assert_eq!(asked.missing(vec![window(1), window(2)], &[], &[], owner), [1], "another window by the same name");
+        assert_eq!(asked.missing(vec![Owner { pid: 99, ..window(2) }], &[], &[], owner), [2], "the handle was reused");
     }
     #[test]
     fn skip_normal_deletes_returned_icons_and_reused_windows() {
