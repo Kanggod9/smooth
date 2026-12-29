@@ -337,7 +337,7 @@ pub struct App {
     failed: u32,
     /// How often in a row not everything could be painted.
     unpainted: u32,
-    pub tray_click: Option<(usize, Instant)>,
+    pub tray_click: Option<(tray::IconId, Instant)>,
     pub tray_hover: tray::Hover,
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
@@ -1890,7 +1890,7 @@ impl App {
         if (crate::icons::LIGHT.swap(!dark, Relaxed) == dark) | (crate::icons::ROUND.swap(round, Relaxed) != round) {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
         }
-        self.tray_pictures();
+        self.st.tray_pictures(&[]);
     }
     /// Without transparency in Windows there is nothing to blur, and a contrast theme wants a plain background.
     fn solid(&self) -> bool {
@@ -2150,7 +2150,8 @@ impl App {
             tray::stop();
             self.tray_hover.end();
             taskbar::give_back(Duration::ZERO);
-            self.st.tray.clear();
+            self.st.set_tray(vec![]);
+            self.tray_click = None;
             self.st.badges.clear();
             self.st.progress.clear();
         }
@@ -3024,19 +3025,11 @@ impl App {
         }
     }
 
-    /// Programs draw them for the taskbar of Windows, sometimes only in black or only in white.
-    fn tray_pictures(&self) {
-        let mut icons = self.st.icons.borrow_mut();
-        icons.retain(|k, _| !k.starts_with("tray:"));
-        for (i, t) in self.st.tray.iter().enumerate() {
-            let b = t.image.as_ref().map(|p| {
-                let lit = if self.st.pal.dark { os::image::for_dark(p) } else { os::image::for_light(p) };
-                Bitmap::new(p.w, p.h, lit.map_or_else(|| p.bgra.clone(), |l| l.bgra))
-            });
-            icons.insert(format!("tray:{i}"), b);
-        }
-    }
     fn tray(&mut self, e: tray::Event) {
+        // Messages already queued when the user returned the taskbar to Explorer.
+        if !self.st.cfg.general.replace_taskbar || self.run.trial {
+            return;
+        }
         match e {
             tray::Event::Icons(mut v) => {
                 // Without words of its own, an icon goes by the name of its program.
@@ -3044,8 +3037,7 @@ impl App {
                     let id = self.st.app_of(util::process_path(tray::owner_pid(i)).unwrap_or_default());
                     i.tip = self.st.app_name(&id);
                 }
-                self.st.tray = v;
-                self.tray_pictures();
+                self.st.set_tray(v);
                 self.dirty |= topic::TRAY;
             }
             tray::Event::Badges(all) => {

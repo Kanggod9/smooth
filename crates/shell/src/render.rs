@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 
-/// `what out.png [light] [contrast] [12h] [en|pl|ru|…] [scale=1.5] [screen=1366x768] [scroll=300] [set=status.seconds=true] [wall=picture.jpg] [accent=#rrggbb]`
+/// `what out.png [light] [contrast] [12h] [en|pl|ru|…] [scale=1.5] [screen=1366x768] [scroll=300] [tray-count=50] [set=status.seconds=true] [wall=picture.jpg] [accent=#rrggbb]`
 /// With an accent the picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
     unsafe {
@@ -91,6 +91,20 @@ pub fn run(args: &[String]) -> Result<()> {
             eprintln!("unknown view: {name}");
             std::process::exit(2);
         };
+        // Exercise overflow and the last row without creating real notification icons.
+        if let Some(n) = val("tray-count").and_then(|v| v.parse::<usize>().ok()).filter(|_| !st.tray.is_empty()) {
+            let original = st.tray.len();
+            st.tray.truncate(n);
+            let mut icons = st.icons.borrow_mut();
+            for i in original..n.min(512) {
+                let mut icon = st.tray[i % original].clone();
+                icon.uid = i as u32;
+                icon.pin_key = format!("demo:{i}");
+                let bitmap = icons[&format!("tray:{}", i % original)].clone();
+                icons.insert(format!("tray:{i}"), bitmap);
+                st.tray.push(icon);
+            }
+        }
         // The pill is as wide as before somebody pointed at it.
         if let Some(k) = st.keys.take() {
             let ctx = Ctx { apps: 0, monitor: k.monitor, w: 1920.0, h: 1080.0 };
@@ -353,6 +367,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 let i = st.tray.len();
                 st.icons.borrow_mut().insert(format!("tray:{i}"), Some(Bitmap::new(p.w, p.h, p.bgra.clone())));
                 let mut icon = os::tray::Icon::default();
+                icon.uid = i as u32;
                 icon.tip = label.into();
                 icon.pin_key = id.into();
                 icon.image = Some(Arc::new(p));

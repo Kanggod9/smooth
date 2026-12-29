@@ -23,6 +23,21 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
+/// An icon's tooltip can change during a press. The owner must stay the same.
+#[derive(PartialEq)]
+pub enum Pressed {
+    Tray(smooth_platform::tray::IconId),
+    Button(String, Option<isize>),
+}
+impl Pressed {
+    fn new(act: &Act, label: &str) -> Self {
+        match act {
+            Act::Tray(id) => Self::Tray(*id),
+            _ => Self::Button(label.into(), window_of(act)),
+        }
+    }
+}
+
 /// What the held mouse button is doing. Screens are given by their input window.
 pub enum Grab {
     None,
@@ -31,9 +46,7 @@ pub enum Grab {
         win: isize,
         slot: Slot,
         place: Place,
-        label: String,
-        /// The window it is about. Two can have the same title.
-        window: Option<isize>,
+        target: Pressed,
         button: Button,
         /// Whether Shift was held.
         shift: bool,
@@ -240,7 +253,8 @@ impl App {
                         self.feel(n, slot, place, None);
                         self.point(n, None);
                         self.grab = Grab::Tray;
-                        self.st.tray_drag = Some(TrayDrag { key, pinned: slot == Slot::Bar(Island::Tray), to: TrayDrop::Keep });
+                        let pinned = slot == Slot::Bar(Island::Tray) && self.is_island(n, slot);
+                        self.st.tray_drag = Some(TrayDrag { key, pinned, to: TrayDrop::Keep });
                         self.dirty |= topic::TRAY;
                         self.drag_tray();
                     }
@@ -504,7 +518,7 @@ impl App {
     /// Tell the owner of a tray icon that the pointer is on it, with every move, as the taskbar of Windows does.
     fn point_at_tray(&mut self, n: usize, hit: Option<(isize, Slot, Option<Place>)>, at: Option<(f32, f32)>) {
         let icon = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).and_then(|(s, r)| match s.act {
-            Act::Tray(i) if !self.run.hands_off => Some((self.st.tray.get(i)?, r)),
+            Act::Tray(i) if !self.run.hands_off => Some((self.st.tray_icon(i)?, r)),
             _ => None,
         });
         let (Some((icon, r)), Some((x, y))) = (icon, at) else { return self.tray_hover.end() };
@@ -746,13 +760,13 @@ impl App {
                 }
                 self.feel(n, slot, place, Some((x, y)));
                 // Next to its icons the island of the tray is taken itself. What is below them is the edge of the screen and counts as the icon.
-                let beside = slot == Slot::Bar(Island::Tray) && r.contains(x, y) && !r.center(24.0, 24.0).contains(x, y);
+                let beside = slot == Slot::Bar(Island::Tray) && self.is_island(n, slot) && r.contains(x, y) && !r.center(24.0, 24.0).contains(x, y);
                 let drag = spot.drag.clone().filter(|_| !beside);
                 let pin = match &spot.act {
                     Act::StartTile(tile) => Some(tile.clone()),
                     _ => None,
                 };
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), window: window_of(&spot.act), button, shift: win::held(VK_SHIFT), x, y, drag, pin, take: spot.take }
+                Grab::Press { win: h, slot, place, target: Pressed::new(&spot.act, &spot.label), button, shift: win::held(VK_SHIFT), x, y, drag, pin, take: spot.take }
             }
         };
     }
@@ -791,13 +805,13 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press { win, slot, place, label, window, button: b, shift, pin, .. } if win == h && b == button => {
+            Grab::Press { win, slot, place, target, button: b, shift, pin, .. } if win == h && b == button => {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label || window_of(&spot.act) != window {
+                if hit != Some((slot, Some(place))) || Pressed::new(&spot.act, &spot.label) != target {
                     return;
                 }
                 if pin.is_some() && !matches!(&spot.act, Act::StartTile(t) if Some(t) == pin.as_ref()) {
@@ -819,7 +833,7 @@ impl App {
                         let act = match (&spot.alt, slot) {
                             (Act::None, _) if self.is_island(n, slot) => Act::Open(What::Menu(Menu::Bar)),
                             (Act::TrayMenu(i), _) if win::held(VK_SHIFT) => {
-                                let Some(icon) = self.st.tray.get(*i) else { return };
+                                let Some(icon) = self.st.tray_icon(*i) else { return };
                                 let pid = smooth_platform::tray::owner_pid(icon);
                                 let end = (pid != 0 && !wins::is_shell(pid)).then_some(pid);
                                 Act::Open(What::Menu(Menu::Tray(end, icon.pin_key.clone())))
@@ -1094,7 +1108,7 @@ impl App {
                 return;
             }
         }
-        let act = place.filter(|_| matches!(slot, Slot::Bar(_))).and_then(|p| self.screens[n].spot(slot, p)).map(|(s, _)| &s.act);
+        let act = place.filter(|_| self.is_island(n, slot)).and_then(|p| self.screens[n].spot(slot, p)).map(|(s, _)| &s.act);
         match act {
             // The program may turn something itself while the pointer is on its icon.
             Some(Act::Tray(_)) => return,
@@ -1147,6 +1161,8 @@ impl App {
         self.hover = None;
         if matches!(self.grab, Grab::Start { .. }) {
             self.drag_pin(n, x, y);
+        } else if matches!(self.grab, Grab::Tray) {
+            self.drag_tray();
         } else {
             self.point(n, Some((x, y)));
             self.point_clip();
@@ -2392,8 +2408,14 @@ mod tests {
     fn win_b_skips_controls_and_hidden_icons() {
         let controls = [(Place::Chrome(0), &Act::Wifi(true))];
         assert_eq!(first_tray(controls.into_iter()), None);
-        let icons = [(Place::Chrome(1), &Act::Tray(3)), (Place::Chrome(2), &Act::Tray(6))];
-        assert_eq!(first_tray(controls.into_iter().chain(icons)), Some(Place::Chrome(1)));
+        let mut i = smooth_platform::tray::Icon::default();
+        let first = Act::Tray(i.id());
+        i.hwnd = 7;
+        let second = Act::Tray(i.id());
+        let icons = [(Place::Body(1), &first), (Place::Body(2), &second)];
+        assert_eq!(first_tray(controls.into_iter().chain(icons)), Some(Place::Body(1)));
+        assert!(Pressed::new(&first, "25%") == Pressed::new(&first, "26%"));
+        assert!(Pressed::new(&first, "25%") != Pressed::new(&second, "25%"));
     }
 
     #[test]

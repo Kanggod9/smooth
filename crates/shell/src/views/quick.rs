@@ -13,6 +13,9 @@ use std::rc::Rc;
 const W: f32 = 384.0;
 const PAD: f32 = 16.0;
 const TRAY_COLS: usize = 8;
+const CELL: f32 = 42.0;
+const TRAY_PAD: f32 = 7.0;
+const FOOT: f32 = 36.0;
 /// Where Windows has its Bluetooth devices, and pairs new ones.
 const DEVICES: &str = "ms-settings:bluetooth";
 
@@ -55,14 +58,15 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
     } else {
         ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
     }
-    let s = ui.spot(q, &tip, 11.0, Act::Tray(i));
-    s.alt = Act::TrayMenu(i);
+    let id = ui.st.tray[i].id();
+    let s = ui.spot(q, &tip, 11.0, Act::Tray(id));
+    s.alt = Act::TrayMenu(id);
     s.tip = Some(tip);
     s.drag = Some(key);
 }
 fn tray_rows(ui: &mut Ui, a: &mut Rect, icons: &[usize], cols: usize) {
     for row in icons.chunks(cols) {
-        for (i, r) in row.iter().zip(a.cut_top(42.0).columns(cols, 0.0)) {
+        for (i, r) in row.iter().zip(a.cut_top(CELL).columns(cols, 0.0)) {
             tray_icon(ui, *i, r.center(38.0, 38.0));
         }
     }
@@ -80,14 +84,39 @@ fn icons_behind_the_arrow_take_no_more_room_than_they_need() {
     assert_eq!([0, 1, 5, 6, 7, 11, 16, 20, 40].map(shape), [(1, 0), (1, 1), (5, 1), (3, 2), (4, 2), (6, 2), (6, 3), (5, 4), (6, 7)]);
     assert!((6..25).all(|n| n % across(n) != 1), "none is alone in the last row");
 }
+/// A floating panel leaves the bar in sight. A growing one starts at the edge of the island.
+fn room(st: &State, ctx: Ctx) -> (f32, f32) {
+    let distance = st.cfg.bar.distance;
+    let height = crate::layout::room(st, ctx).min(ctx.h - distance - 8.0 - (super::bar::PILL_H - super::bar::H) / 2.0);
+    ((ctx.w - 2.0 * distance.max(8.0)).max(1.0), height.max(1.0))
+}
+fn columns(width: f32, max: usize) -> usize {
+    ((width / CELL) as usize).clamp(1, max)
+}
 pub fn tray_size(st: &State, ctx: Ctx) -> (f32, f32) {
     let n = super::bar::other_tray(st, ctx).len().max(1);
-    (across(n) as f32 * 42.0 + 14.0, n.div_ceil(across(n)) as f32 * 42.0 + 14.0)
+    let (width, height) = room(st, ctx);
+    let cols = columns(width - TRAY_PAD * 2.0, across(n));
+    // Show whole rows even on a short screen. The rest scroll behind the first ones.
+    let rows = ((height - TRAY_PAD * 2.0) / CELL).floor().max(1.0).min(n.div_ceil(cols) as f32);
+    ((cols as f32 * CELL + TRAY_PAD * 2.0).min(width), (rows * CELL + TRAY_PAD * 2.0).min(height))
 }
 pub fn tray_panel(ui: &mut Ui) {
     let icons = super::bar::other_tray(ui.st, ui.ctx);
-    let mut a = ui.p.area().inset(7.0, 7.0);
-    tray_rows(ui, &mut a, &icons, across(icons.len()));
+    let mut a = ui.p.area().inset(TRAY_PAD, TRAY_PAD);
+    let cols = columns(a.w, across(icons.len()));
+    let height = icons.len().div_ceil(cols) as f32 * CELL;
+    if height > a.h {
+        ui.out.body = Some((a, height));
+    } else {
+        tray_rows(ui, &mut a, &icons, cols);
+    }
+}
+pub fn tray_body(ui: &mut Ui) {
+    let icons = super::bar::other_tray(ui.st, ui.ctx);
+    let mut a = ui.p.area();
+    let cols = columns(a.w, across(icons.len()));
+    tray_rows(ui, &mut a, &icons, cols);
 }
 fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
     let all = || st.screens.first().filter(|_| st.cfg.quick.all_screens);
@@ -182,8 +211,8 @@ pub fn useful(st: &State, t: Tile) -> bool {
     t != Tile::BatterySaver || st.battery.is_some()
 }
 /// Those of one kind that are shown, in their order.
-fn tiles(st: &State, wide: bool) -> Vec<Tile> {
-    st.cfg.quick.tiles.iter().copied().filter(|t| t.wide() == wide && useful(st, *t)).collect()
+fn tiles(st: &State, wide: bool) -> impl Iterator<Item = Tile> + '_ {
+    st.cfg.quick.tiles.iter().copied().filter(move |t| t.wide() == wide && useful(st, *t))
 }
 const WIDE: (usize, f32) = (2, 62.0);
 const SMALL: (usize, f32) = (4, 66.0);
@@ -195,7 +224,7 @@ fn tiles_height(n: usize, (cols, h): (usize, f32)) -> f32 {
     }
 }
 fn small_height(st: &State) -> f32 {
-    let h = tiles_height(tiles(st, false).len(), SMALL);
+    let h = tiles_height(tiles(st, false).count(), SMALL);
     // The mixer takes their place, and has to fit into it.
     if st.mixer {
         h.max(tiles_height(8, SMALL))
@@ -204,30 +233,52 @@ fn small_height(st: &State) -> f32 {
     }
 }
 
-/// The icons in the background, and the last row.
-fn foot_height(st: &State) -> f32 {
-    match tray(st).len().div_ceil(TRAY_COLS) {
-        0 => 36.0,
-        rows => 28.0 + rows as f32 * 42.0 + 8.0 + 36.0,
+/// The panel has one scrolling area. Keep the tray and volume in place when
+/// possible, then scroll the controls, and finally the tray as well.
+struct Main {
+    size: (f32, f32),
+    cols: usize,
+    tray: f32,
+    controls: f32,
+    scroll_controls: bool,
+    scroll_tray: bool,
+}
+impl Main {
+    fn new(st: &State, ctx: Ctx) -> Self {
+        let (width, height) = room(st, ctx);
+        let w = W.min(width);
+        let cols = columns(w - PAD * 2.0, TRAY_COLS);
+        let n = if st.cfg.bar.tray_arrow { 0 } else { st.visible_tray().count() };
+        let tray = match n.div_ceil(cols) {
+            0 => 0.0,
+            rows => 28.0 + rows as f32 * CELL + 8.0,
+        };
+        let sliders = if brightness(st, ctx).is_some() { 2.0 } else { 1.0 };
+        let top = tiles_height(tiles(st, true).count(), WIDE) + sliders * 48.0;
+        let small = small_height(st);
+        let h = (PAD * 2.0 + top + small + tray + FOOT).min(height);
+        let left = h - PAD * 2.0 - FOOT - tray;
+        let scroll_controls = left < top + if st.mixer { 96.0 } else { small.min(SMALL.1) };
+        let scroll_tray = scroll_controls && left < 96.0;
+        let controls = top + if st.mixer { 28.0 + session_height(st) + 12.0 } else { small };
+        Self { size: (w, h), cols, tray, controls, scroll_controls, scroll_tray }
     }
 }
 
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
-        Quick::Main => {
-            let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
-            PAD * 2.0 + tiles_height(tiles(st, true).len(), WIDE) + sliders * 48.0 + small_height(st) + foot_height(st)
-        }
+        Quick::Main => return Main::new(st, ctx).size,
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Vpn => (PAD * 2.0 + 48.0 + (st.net.vpns.len() as f32 * 48.0).max(150.0) + 46.0).min(440.0),
-        Quick::Tray => (PAD * 2.0 + 48.0 + every_tray(st).len().max(1) as f32 * 46.0).min(500.0),
+        Quick::Tray => (PAD * 2.0 + 48.0 + st.tray.iter().filter(|i| i.available()).count().max(1) as f32 * 46.0).min(500.0),
         Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
         Quick::Power => {
             let above = if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 };
             PAD * 2.0 + 48.0 + above + 28.0 + (st.plans.len() as f32 * 42.0).min(260.0) + 44.0
         }
     };
-    (W, h.min(ctx.h - 24.0))
+    let (width, height) = room(st, ctx);
+    (W.min(width), h.min(height))
 }
 
 pub fn draw(ui: &mut Ui, q: Quick) {
@@ -237,7 +288,7 @@ pub fn draw(ui: &mut Ui, q: Quick) {
         Quick::Tray => {
             let mut a = a;
             head(ui, &mut a, tr("Show on the bar"), None);
-            let n = every_tray(ui.st).len();
+            let n = ui.st.tray.iter().filter(|i| i.available()).count();
             if n == 0 {
                 ui.center(tr("No tray icons"), a, 13.0, 400, ui.c.dim);
             } else {
@@ -423,7 +474,7 @@ fn small_tile(ui: &mut Ui, r: Rect, t: Tile) {
 }
 
 fn small_tiles(ui: &mut Ui, mut a: Rect) {
-    for row in tiles(ui.st, false).chunks(SMALL.0) {
+    for row in tiles(ui.st, false).collect::<Vec<_>>().chunks(SMALL.0) {
         for (t, r) in row.iter().zip(a.cut_top(SMALL.1).columns(SMALL.0, 8.0)) {
             small_tile(ui, r, *t);
         }
@@ -445,9 +496,9 @@ fn level(ui: &mut Ui, r: Rect, v: f32, text: &str) {
     }
 }
 
-fn main(ui: &mut Ui, mut a: Rect) {
+fn controls(ui: &mut Ui, mut a: Rect, in_list: bool) {
     let (st, c) = (ui.st, ui.c);
-    let all = tiles(st, true);
+    let all: Vec<_> = tiles(st, true).collect();
     let mut area = a.cut_top(tiles_height(all.len(), WIDE));
     for row in all.chunks(WIDE.0) {
         // One without a neighbour has the row for itself.
@@ -477,29 +528,50 @@ fn main(ui: &mut Ui, mut a: Rect) {
 
     // Use the tile area so the volume control and the tray stay under the pointer.
     let all = small_height(st);
-    let mut area = a.cut_top(all.min((a.h - foot_height(st)).max(SMALL.1)));
     if st.mixer {
-        ui.text(label, area.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
-        area.cut_bottom(12.0);
-        ui.out.body = Some((area, session_height(st)));
-    } else if area.h < all - 1.0 {
+        ui.text(label, a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+        a.cut_bottom(12.0);
+        if in_list {
+            sessions(ui, a);
+        } else {
+            ui.out.body = Some((a, session_height(st)));
+        }
+    } else if !in_list && a.h < all - 1.0 {
         // A low screen has no room for all of them at once.
-        area.cut_bottom(8.0);
-        ui.out.body = Some((area, all - 12.0));
+        a.cut_bottom(8.0);
+        ui.out.body = Some((a, all - 12.0));
     } else {
-        small_tiles(ui, area);
+        small_tiles(ui, a);
     }
-    let icons = tray(st);
+}
+
+fn background(ui: &mut Ui, mut a: Rect, cols: usize) {
+    let icons = tray(ui.st);
     if !icons.is_empty() {
         let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
         let label = tr("Pin icons");
         let width = ui.p.measure(label, 13.0, 600) + 40.0;
         ui.button(heading.cut_right(width), Some(g::PIN), label, Kind::Normal, Act::Open(What::Quick(Quick::Tray)));
-        ui.text(tr("In the background"), heading, 12.5, 600, c.dim);
-        tray_rows(ui, &mut a, &icons, TRAY_COLS);
-        a.cut_top(8.0);
+        ui.text(tr("In the background"), heading, 12.5, 600, ui.c.dim);
+        tray_rows(ui, &mut a, &icons, cols);
     }
-    let mut foot = a.cut_top(36.0);
+}
+
+fn main(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let m = Main::new(st, ui.ctx);
+    let mut foot = a.cut_bottom(FOOT);
+    if m.scroll_tray {
+        ui.out.body = Some((a, m.controls + m.tray));
+    } else {
+        let grid = a.cut_bottom(m.tray);
+        if m.scroll_controls {
+            ui.out.body = Some((a, m.controls));
+        } else {
+            controls(ui, a, false);
+        }
+        background(ui, grid, m.cols);
+    }
     ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
     ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
@@ -783,8 +855,19 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 choice(ui, a.cut_top(42.0).inset(0.0, 2.0), &p.name, p.active, Act::Plan(p.id));
             }
         }
-        Quick::Main if st.mixer => sessions(ui, a),
-        Quick::Main => small_tiles(ui, a),
+        Quick::Main => {
+            let m = Main::new(st, ui.ctx);
+            if m.scroll_controls {
+                controls(ui, a.cut_top(m.controls), true);
+                if m.scroll_tray {
+                    background(ui, a, m.cols);
+                }
+            } else if st.mixer {
+                sessions(ui, a);
+            } else {
+                small_tiles(ui, a);
+            }
+        }
     }
 }
 
@@ -889,6 +972,51 @@ mod tests {
         assert!(device(&st, &phones).is_none() && device(&st, &mouse).is_some());
         st.net.asked = asked(true);
         assert!(matches!(device(&st, &phones), Some(Act::Device(_, true))));
+    }
+    #[test]
+    fn crowded_trays_keep_a_separate_button_for_every_icon() {
+        use crate::ui::tests::{screen, state, Easel};
+        use smooth_core::config::Island;
+        let easel = Easel::new();
+        let mut st = state();
+        let mut icon = smooth_platform::tray::Icon::default();
+        icon.image = Some(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+        for n in 0..97 {
+            icon.uid = n;
+            icon.pin_key = format!("app:chat:{n}");
+            st.tray.push(icon.clone());
+        }
+        st.cfg.quick.tiles = Tile::ALL.to_vec();
+        st.cfg.bar.toggle_tray_hidden("app:chat:3");
+        for (arrow, floating, mixer) in [(false, false, false), (false, true, true), (true, true, false), (true, false, false)] {
+            let ctx = screen(420.0);
+            st.cfg.bar.tray_arrow = arrow;
+            st.cfg.bar.floating_panels = floating;
+            st.mixer = mixer;
+            let what = if arrow { What::Widget(Island::Tray) } else { What::Quick(Quick::Main) };
+            let size = if arrow { tray_size(&st, ctx) } else { size(&st, ctx, Quick::Main) };
+            assert!(size.1 <= crate::layout::room(&st, ctx));
+            let panel = easel.draw(&st, ctx, size, |ui| crate::views::draw(ui, &what));
+            let (area, whole) = panel.body.expect("the grid must scroll");
+            assert!(area.h >= 42.0 && area.h < whole && area.bottom() <= size.1);
+            if !arrow {
+                assert!(panel.spots.iter().any(|s| matches!(s.act, Act::Open(What::Menu(Menu::Power))) && s.r.y >= area.bottom() && s.r.h == 36.0));
+            }
+            let list = easel.draw(&st, ctx, (area.w, whole), |ui| crate::views::body(ui, &what));
+            let mut cells = vec![];
+            let mut ids = vec![];
+            for s in &list.spots {
+                let Act::Tray(id) = s.act else { continue };
+                assert!(matches!(s.alt, Act::TrayMenu(j) if j == id));
+                assert_eq!(s.drag.as_ref(), Some(&st.tray_icon(id).unwrap().pin_key));
+                assert!(s.r.y >= 0.0 && s.r.bottom() <= whole && s.r.x >= 0.0 && s.r.right() <= area.w);
+                assert!(cells.iter().all(|r: &Rect| (s.r.x - r.x).abs() >= 38.0 || (s.r.y - r.y).abs() >= 38.0));
+                cells.push(s.r);
+                ids.push(id);
+            }
+            assert_eq!(ids, st.tray_icons().iter().map(|&i| st.tray[i].id()).collect::<Vec<_>>());
+            assert!(whole - cells.last().unwrap().bottom() < 12.0, "the last row is reachable at the end");
+        }
     }
     #[test]
     fn mixer_keeps_volume_and_tray_in_place() {

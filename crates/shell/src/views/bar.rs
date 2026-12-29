@@ -415,15 +415,18 @@ fn pinned_tray(st: &State, ctx: Ctx) -> (Vec<usize>, usize) {
 }
 /// What is behind the arrow.
 pub fn other_tray(st: &State, ctx: Ctx) -> Vec<usize> {
+    if !st.cfg.bar.tray_arrow {
+        return vec![];
+    }
     let (pins, visible) = pinned_tray(st, ctx);
-    let mut all = if st.cfg.bar.tray_arrow { st.tray_icons() } else { vec![] };
+    let mut all = st.tray_icons();
     all.retain(|i| !pins[..visible].contains(i));
     all
 }
 
 fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
     let ((pins, visible), arrow) = (pinned_tray(st, ctx), st.cfg.bar.tray_arrow);
-    let others = !other_tray(st, ctx).is_empty();
+    let others = arrow && st.visible_tray().any(|i| !pins[..visible].contains(&i));
     if pins.is_empty() && !others {
         return;
     }

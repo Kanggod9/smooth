@@ -353,8 +353,8 @@ pub enum Act {
     Keyboard(isize),
     Mode(os::power::Mode),
     Plan(u128),
-    Tray(usize),
-    TrayMenu(usize),
+    Tray(os::tray::IconId),
+    TrayMenu(os::tray::IconId),
     Wallpaper(String),
     ScreenDay(i64),
     RunDialog,
@@ -1141,20 +1141,55 @@ impl State {
             id.to_string()
         }
     }
+    /// A panel may still be showing the previous list when an icon goes away.
+    pub fn tray_icon(&self, id: os::tray::IconId) -> Option<&os::tray::Icon> {
+        self.tray.iter().find(|i| i.id() == id && i.available() && !self.cfg.bar.tray_hidden.contains(&i.pin_key))
+    }
+    pub fn set_tray(&mut self, next: Vec<os::tray::Icon>) {
+        let previous = std::mem::replace(&mut self.tray, next);
+        self.tray_pictures(&previous);
+    }
+    /// Programs draw icons for a light or dark taskbar. Reuse the bitmap and
+    /// its GPU copy when only the tooltip, version or a neighbour changed.
+    pub fn tray_pictures(&self, previous: &[os::tray::Icon]) {
+        let mut icons = self.icons.borrow_mut();
+        for (i, t) in self.tray.iter().enumerate() {
+            if previous.get(i).is_some_and(|old| match (&old.image, &t.image) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }) {
+                continue;
+            }
+            let b = t.image.as_ref().map(|p| {
+                let lit = if self.pal.dark { os::image::for_dark(p) } else { os::image::for_light(p) };
+                Bitmap::new(p.w, p.h, lit.map_or_else(|| p.bgra.clone(), |l| l.bgra))
+            });
+            icons.insert(format!("tray:{i}"), b);
+        }
+        for i in self.tray.len()..previous.len() {
+            icons.remove(&format!("tray:{i}"));
+        }
+    }
     /// The pinned tray icons, as they would be if the one on the pointer were let go now.
     pub fn tray_pins(&self) -> Vec<usize> {
         let mut bar = std::borrow::Cow::Borrowed(&self.cfg.bar);
         if let Some(d) = self.tray_drag.as_ref().filter(|d| d.to != TrayDrop::Keep) {
             d.pins(bar.to_mut());
         }
-        let of = |key: &String| (0..self.tray.len()).filter(|i| self.tray[*i].available() && self.tray[*i].pin_key == *key).collect::<Vec<_>>();
-        bar.tray_pins.iter().flat_map(of).collect()
+        bar.tray_pins.iter().flat_map(|key| (0..self.tray.len()).filter(move |i| self.tray[*i].available() && self.tray[*i].pin_key == *key)).collect()
+    }
+    /// Measuring the panel needs only a count. Keep sorting for the actual grid.
+    pub fn visible_tray(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.tray.len()).filter(|i| self.tray[*i].available() && !self.cfg.bar.tray_hidden.contains(&self.tray[*i].pin_key))
     }
     /// All tray icons somebody wants to see, in their order for the panels.
     pub fn tray_icons(&self) -> Vec<usize> {
-        let bar = &self.cfg.bar;
-        let mut all: Vec<usize> = (0..self.tray.len()).filter(|i| self.tray[*i].available() && !bar.tray_hidden.contains(&self.tray[*i].pin_key)).collect();
-        all.sort_by_key(|i| bar.tray_order.iter().position(|k| *k == self.tray[*i].pin_key).unwrap_or(usize::MAX));
+        let order = &self.cfg.bar.tray_order;
+        let mut all: Vec<usize> = self.visible_tray().collect();
+        if !order.is_empty() {
+            all.sort_by_cached_key(|i| order.iter().position(|k| *k == self.tray[*i].pin_key).unwrap_or(usize::MAX));
+        }
         if let Some(TrayDrag { key, to: TrayDrop::Among(there), .. }) = &self.tray_drag {
             let at = |k: &String| all.iter().position(|i| self.tray[*i].pin_key == *k);
             if let (Some(from), Some(to)) = (at(key), at(there)) {
@@ -1380,6 +1415,56 @@ pub mod tests {
             assert_eq!(now(Animations::On, Saving::Always), (true, true));
             assert_eq!(now(Animations::Off, Saving::Never), (false, false));
         }
+    }
+    #[test]
+    fn tray_order_keeps_siblings_and_skips_hidden_icons() {
+        let mut st = with(vec![]);
+        let mut icon = os::tray::Icon::default();
+        icon.image = Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![255; 4] }));
+        for key in ["a", "b", "a", "c", "d", "e", "f"] {
+            icon.hwnd += 1;
+            icon.pin_key = key.into();
+            st.tray.push(icon.clone());
+        }
+        st.tray[3].hidden = true;
+        st.tray[4].image = None;
+        st.cfg.bar.toggle_tray_hidden("e");
+        st.cfg.bar.toggle_tray_pin("a");
+        st.cfg.bar.tray_order = vec!["b".into(), "a".into(), "e".into()];
+        assert_eq!(st.visible_tray().count(), 4);
+        assert_eq!(st.tray_icons(), [1, 0, 2, 6]);
+        assert_eq!(st.tray_pins(), [0, 2]);
+    }
+    #[test]
+    fn tray_updates_keep_the_picture_and_the_right_owner() {
+        let mut st = with(vec![]);
+        let mut a = os::tray::Icon::default();
+        a.pin_key = "one pin".into();
+        a.hwnd = 1;
+        a.image = Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![0, 0, 0, 255] }));
+        let mut b = a.clone();
+        b.hwnd = 2;
+        st.set_tray(vec![a.clone(), b.clone()]);
+        let first = st.icon("tray:0").unwrap();
+        let second = st.icon("tray:1").unwrap();
+        a.tip = "Now playing".into();
+        b.image = Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![0, 0, 255, 255] }));
+        st.set_tray(vec![a.clone(), b.clone()]);
+        assert!(Rc::ptr_eq(&first, &st.icon("tray:0").unwrap()));
+        assert!(!Rc::ptr_eq(&second, &st.icon("tray:1").unwrap()));
+        assert_eq!(st.icon("tray:1").unwrap().bgra, [0, 0, 255, 255]);
+        st.pal.dark = false;
+        st.tray_pictures(&[]);
+        assert_eq!(st.icon("tray:0").unwrap().bgra, [0, 0, 0, 255]);
+        st.set_tray(vec![b.clone()]);
+        assert!(st.tray_icon(a.id()).is_none());
+        assert_eq!(st.tray_icon(b.id()).unwrap().hwnd, 2);
+        assert_eq!(st.icon("tray:0").unwrap().bgra, [0, 0, 255, 255]);
+        assert!(!st.icons.borrow().contains_key("tray:1"));
+        st.cfg.bar.toggle_tray_hidden(&b.pin_key);
+        assert!(st.tray_icon(b.id()).is_none());
+        st.set_tray(vec![]);
+        assert!(!st.icons.borrow().contains_key("tray:0"));
     }
     #[test]
     fn an_app_keeps_its_own_icon_until_the_chosen_one_is_there() {

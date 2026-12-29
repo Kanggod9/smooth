@@ -358,9 +358,21 @@ passes it on unchanged, so Explorer stays up to date and takes over without a ga
 not documented by Microsoft; the notes of the [ManagedShell](https://github.com/cairoshell/ManagedShell) project (Apache-2.0) were the source.
 The parser accepts any bytes without panicking.
 
-What was running before Smooth has sent its icon to Explorer already. Smooth asks for it as Explorer does after a restart, with `TaskbarCreated`: everybody
-at the start, then those without an icon after 3, 12 and 40 seconds, and again whenever Explorer's window was in front of ours for a moment. No window is asked more
-than five times, so all of this comes to an end. A change to an icon we never heard of, which Explorer accepts, brings the icon too if it says enough.
+Programs that were running before Smooth sent their icons to Explorer. Smooth broadcasts `TaskbarCreated` on startup and also asks
+message-only windows directly. They miss the broadcast and can have their own icons even when another window of the program has answered.
+The next checks follow at intervals of 3, 12 and 40 seconds. Smooth also checks when it gets back in front of Explorer. These checks
+ask each window at most five times per Explorer session. If a program removed an icon during a restart, Smooth waits for both taskbars
+to be ready before asking that owner once more.
+
+Explorer may accept changes to an icon Smooth has never seen. Smooth keeps the fields together by GUID or by window and icon number,
+including when the picture and click callback arrive in separate messages. Both are needed to recover the icon. Smooth asks for the
+registration again if it missed the version that determines how to send clicks. A delete, a new registration,
+an owner going away or a new Explorer clears the incomplete record. An app that never sends its icon again can still be absent.
+
+The grid behind the arrow scrolls by the same mechanism as other lists. Quick settings keeps the last row of controls in place and
+scrolls the tiles, then the controls and, when needed, the tray with them. A click follows the icon's identity if the list changes.
+To check a crowded panel without changing the desktop, run `smooth --render tray-quick quick.png screen=1280x420 tray-count=97 scroll=9999`.
+The same options work with `tray-arrow`.
 
 Menus of Windows stay on top by themselves, but what a program draws instead often does not. While such a window of a tray icon is in front, ours on
 that screen go right below it. A window the taskbar would show does not have that effect, or the bar would be gone for as long as it is in front.
