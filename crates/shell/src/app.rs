@@ -40,6 +40,41 @@ use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// A screen can regain its disk island while another screen keeps the other meters running.
+#[derive(Default)]
+struct MeterDemand {
+    bar: bool,
+    disk: bool,
+    gpu: bool,
+    widget: Option<Island>,
+}
+
+impl MeterDemand {
+    fn include(&mut self, island: Island) {
+        self.bar |= island.meter();
+        self.disk |= island == Island::Disk;
+        self.gpu |= island == Island::Gpu;
+    }
+
+    fn disks(&self) -> bool {
+        self.disk || self.widget == Some(Island::Disk)
+    }
+
+    fn interval(&self, game: bool, looks: u32, measured_disks: bool) -> Option<u64> {
+        let first = self.disks() && !measured_disks;
+        measure_every(self.bar, self.widget.is_some_and(Island::meter), game, if first { 0 } else { looks })
+    }
+}
+
+/// A skipped query says nothing about the previous reading. An actual scan
+/// with no drives, on the other hand, must retire drives that disappeared.
+fn replace_stats(previous: &mut stats::Stats, mut now: stats::Stats, disks_read: bool) {
+    if !disks_read {
+        now.disks = std::mem::take(&mut previous.disks);
+    }
+    *previous = now;
+}
+
 /// Milliseconds until the computer is measured again; `None` when nobody would see it. `looks`: how often it was since somebody could see it.
 fn measure_every(on_bar: bool, opened: bool, game: bool, looks: u32) -> Option<u64> {
     match () {
@@ -350,6 +385,8 @@ pub struct App {
     visible: bool,
     /// How often the computer was measured since the numbers came into view.
     looks: u32,
+    /// Whether the last request included disks.
+    measured_disks: bool,
     /// The player whose sound moves the bars.
     listening: Option<String>,
     /// Whether the volume of single programs can be seen.
@@ -465,7 +502,7 @@ impl App {
             desks: None,
             light: power::brightness(link.post(Msg::Screens)),
             power: power::schemes(link.post(Msg::Schemes)),
-            stats: jobs::stats(&link),
+            stats: jobs::stats(&link, st.cfg.bar.initial_drive()),
             clips: jobs::clips(&link),
             loader: Loader::new(&link),
         };
@@ -533,6 +570,7 @@ impl App {
             rooms: taskbar::Rooms::now(),
             visible: true,
             looks: 0,
+            measured_disks: false,
             listening: None,
             mixing: false,
             songs: HashMap::new(),
@@ -784,22 +822,38 @@ impl App {
     fn shows(&self, which: impl Fn(Island) -> bool) -> bool {
         self.visible && self.screens.iter().any(|s| s.side == Side::Here && s.bar.iter().any(|b| which(b.0)))
     }
+    /// Use the short wait at the edge to start the reading before the first frame.
+    /// A pending reveal can also arrive before Windows reports the display awake.
+    fn meter_demand(&self) -> MeterDemand {
+        let mut meters = MeterDemand::default();
+        if let Some(What::Widget(i)) = self.panel() {
+            meters.widget = Some(*i);
+        }
+        let revealing = self.waiting(Tick::Reveal);
+        for s in &self.screens {
+            if self.visible && s.side == Side::Here || revealing && self.called_at_edge(s) {
+                for (i, _) in &s.bar {
+                    meters.include(*i);
+                }
+            }
+        }
+        meters
+    }
+    fn stop_measuring(&mut self) {
+        self.cancel(Tick::Stats);
+        self.measured_disks = false;
+        if std::mem::take(&mut self.looks) > 0 {
+            let _ = self.to.stats.send(None);
+        }
+    }
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
         self.media_keys();
-        let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
-            Some(What::Widget(i)) => Some(*i),
-            _ => None,
-        };
-        if let Some(ms) = measure_every(self.shows(Island::meter), widget.is_some_and(Island::meter), self.game, self.looks) {
-            if !self.waiting(Tick::Stats) {
-                self.after(Tick::Stats, ms);
-            }
+        if let Some(ms) = self.meter_demand().interval(self.game, self.looks, self.measured_disks) {
+            // An earlier timer is kept. A returning disk needn't wait for the next regular sample.
+            self.after(Tick::Stats, ms);
         } else {
-            self.cancel(Tick::Stats);
-            if std::mem::take(&mut self.looks) > 0 {
-                let _ = self.to.stats.send(None);
-            }
+            self.stop_measuring();
         }
         if !(self.st.cfg.status.seconds && self.st.cfg.status.shows(Symbol::Clock) && self.shows(|i| i == Island::Status)) {
             self.cancel(Tick::Clock);
@@ -927,16 +981,22 @@ impl App {
                 self.dirty |= topic::TIMER | if song { topic::MEDIA } else { 0 };
             }
             Tick::Stats => {
+                // A hide and an already due stats tick can be in the same batch.
+                let meters = self.meter_demand();
+                if meters.interval(self.game, self.looks, self.measured_disks).is_none() {
+                    self.stop_measuring();
+                    return;
+                }
+                if meters.disks() && !self.measured_disks {
+                    self.looks = 0;
+                }
+                self.measured_disks = meters.disks();
                 self.looks = self.looks.saturating_add(1);
-                let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
-                    Some(What::Widget(i)) => Some(*i),
-                    _ => None,
-                };
-                let (disk, gpu) = (self.shows(|i| i == Island::Disk), self.shows(|i| i == Island::Gpu));
-                let (disks, card) = (widget == Some(Island::Disk), widget == Some(Island::Gpu));
+                let (widget, gpu) = (meters.widget, meters.gpu);
+                let card = widget == Some(Island::Gpu);
                 let ask = stats::Ask {
-                    disks: disks || disk,
-                    disk_activity: disks || disk && self.st.cfg.bar.disk == DiskShows::Activity,
+                    disks: meters.disks(),
+                    disk_activity: widget == Some(Island::Disk) || meters.disk && self.st.cfg.bar.disk == DiskShows::Activity,
                     adapter: self.st.cfg.bar.adapter.clone(),
                     gpu: card || gpu,
                     card: self.st.cfg.bar.card.clone(),
@@ -1033,7 +1093,7 @@ impl App {
             Tick::Reveal => {
                 // A window may have come into the corner by now.
                 self.look_around();
-                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
+                if let Some(s) = self.screens.iter().find(|s| self.called_at_edge(s)) {
                     self.revealed = Some(s.m.id);
                     self.look_around();
                 }
@@ -1707,7 +1767,11 @@ impl App {
                     self.after(Tick::Cover, 300);
                 }
             }
-            Msg::Stats(s, top) => {
+            Msg::InitialDisks(disks) => {
+                st.stats.disks = disks;
+                self.dirty |= topic::DISKS;
+            }
+            Msg::Stats { now: s, top, disks_read } => {
                 let was = views::bar::meters(st);
                 st.cpu.push_back(s.cpu);
                 st.traffic.push_back((s.down as f32, s.up as f32));
@@ -1718,7 +1782,7 @@ impl App {
                 while st.traffic.len() > 60 {
                     st.traffic.pop_front();
                 }
-                st.stats = s;
+                replace_stats(&mut st.stats, s, disks_read);
                 if let Some(t) = top {
                     st.top = t;
                 }
@@ -2616,6 +2680,10 @@ impl App {
     }
     pub fn at_edge(&self, s: &Overlay) -> bool {
         self.depth(s).is_some_and(|d| (d as f32) <= (6.0 * s.scale).max(4.0)) && !s.spares(self.pointer())
+    }
+    /// A full-screen program keeps the edge. A panel can hear the pointer away from it too.
+    pub fn called_at_edge(&self, s: &Overlay) -> bool {
+        s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)
     }
     fn near(&self, s: &Overlay) -> bool {
         // The pill of an upright bar can be much deeper than the others.
@@ -3782,6 +3850,44 @@ mod tests {
         assert_eq!(measure_every(true, false, true, 0), Some(0));
         assert_eq!(measure_every(true, false, true, 1), Some(250));
         assert_eq!(measure_every(true, false, true, 2), Some(5000));
+    }
+
+    #[test]
+    fn disk_demand_is_rechecked_when_the_bar_hides_or_returns() {
+        // A previously queued tick shouldn't read anything after the only bar hides.
+        let mut meters = MeterDemand::default();
+        meters.include(Island::Status);
+        assert_eq!(meters.interval(false, 4, true), None);
+        // A CPU meter on another screen can keep the regular timer running.
+        meters.include(Island::Cpu);
+        assert_eq!(meters.interval(false, 4, false), Some(2000));
+        meters.include(Island::Disk);
+        for game in [false, true] {
+            assert_eq!(meters.interval(game, 4, false), Some(0));
+            assert_eq!(meters.interval(game, 1, true), Some(250));
+        }
+        assert_eq!(meters.interval(false, 4, true), Some(2000));
+        let panel = MeterDemand { widget: Some(Island::Disk), ..Default::default() };
+        assert_eq!(panel.interval(false, 4, false), Some(0));
+        assert_eq!(panel.interval(false, 4, true), Some(1000));
+    }
+
+    #[test]
+    fn skipped_disk_queries_preserve_capacity_but_new_scans_replace_it() {
+        let mut previous = stats::Stats::default();
+        let drive = |letter, free| stats::Disk { letter, free, total: 500 << 30, ..Default::default() };
+        let scan = |disks| stats::Stats { disks, ..Default::default() };
+        replace_stats(&mut previous, scan(vec![drive('C', 175 << 30), drive('D', 60 << 30)]), true);
+        for cpu in [0.3, 0.4] {
+            replace_stats(&mut previous, stats::Stats { cpu, ..Default::default() }, false);
+            assert_eq!(previous.cpu, cpu);
+            assert_eq!(previous.disks.len(), 2);
+            assert_eq!(previous.disks[0].free, 175 << 30);
+        }
+        replace_stats(&mut previous, scan(vec![drive('C', 0)]), true);
+        assert_eq!(previous.disks, [drive('C', 0)]);
+        replace_stats(&mut previous, scan(vec![]), true);
+        assert!(previous.disks.is_empty());
     }
 
     #[test]

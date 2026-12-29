@@ -68,7 +68,13 @@ pub enum Msg {
     Tray(os::tray::Event),
     Numbers(os::badges::Numbers),
     Windows(os::wins::Change),
-    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+    /// Free space for the first reveal, before periodic measurements start.
+    InitialDisks(Vec<os::stats::Disk>),
+    Stats {
+        now: os::stats::Stats,
+        top: Option<Vec<os::stats::Process>>,
+        disks_read: bool,
+    },
     Copied(Copied),
     /// Pictures dropped on the bar that were no files, and the text that came with them.
     Brought(Vec<Copied>, Option<String>),
@@ -289,10 +295,16 @@ pub fn words(link: &Link, path: String) {
 }
 
 /// Measures the computer when asked. `None`: nobody looks any more.
-pub fn stats(link: &Link) -> Sender<Option<os::stats::Ask>> {
+pub fn stats(link: &Link, initial_drive: Option<&str>) -> Sender<Option<os::stats::Ask>> {
     let (tx, rx) = channel::<Option<os::stats::Ask>>();
     let link = link.clone();
+    let initial_drive = initial_drive.map(str::to_owned);
     thread("stats", move || {
+        // Use this worker so the first reading can never overtake a newer scan.
+        // A hidden bar needs no open counters or polling after this one lookup.
+        if let Some(drive) = initial_drive {
+            link.send(Msg::InitialDisks(os::stats::initial_disks(&drive)));
+        }
         let mut s = os::stats::Sampler::default();
         while let Ok(mut ask) = rx.recv() {
             while let Ok(next) = rx.try_recv() {
@@ -310,7 +322,7 @@ pub fn stats(link: &Link) -> Sender<Option<os::stats::Ask>> {
                     None
                 }
             };
-            link.send(Msg::Stats(now, list));
+            link.send(Msg::Stats { now, top: list, disks_read: ask.disks });
         }
     });
     tx
