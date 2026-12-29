@@ -8,7 +8,7 @@ those who use Smooth: what they will notice, in plain words.
 ### Drive meter on a hidden bar
 
 - When you move the pointer to the screen edge, all parts of the bar start appearing together, even at the far end.
-- Smooth starts checking free space as the pointer reaches the edge. The drive meter keeps its last reading between checks and shows a dash while waiting for the first one. A full drive still shows 0 KB free.
+- Smooth checks free space once at startup for a bar that can hide, then refreshes it as the pointer reaches the edge. The drive meter keeps its last reading between checks and shows a dash while waiting for the first one. A full drive still shows 0 KB free.
 - The meter leaves room for the number so that the rest of the bar stays in place when the reading arrives.
 
 ## 0.7.1

@@ -2,7 +2,7 @@
 use crate::ask::{self, Audience, Outcome, Who};
 use smooth_core::agents::{Agent, Maker};
 use smooth_core::color::Color;
-use smooth_core::config::{Ai, Config, Tool};
+use smooth_core::config::{Ai, Bar, Config, DiskShows, Hide, Island, Tool};
 use smooth_core::date::{self, Date};
 use smooth_core::feeds::{self, Town, Weather};
 use smooth_core::i18n::tr;
@@ -68,6 +68,8 @@ pub enum Msg {
     Tray(os::tray::Event),
     Numbers(os::badges::Numbers),
     Windows(os::wins::Change),
+    /// Free space for the first reveal, before periodic measurements start.
+    InitialDisks(Vec<os::stats::Disk>),
     Stats {
         now: os::stats::Stats,
         top: Option<Vec<os::stats::Process>>,
@@ -345,11 +347,25 @@ pub fn words(link: &Link, path: String) {
     thread("words", move || link.send(Msg::Words(os::ocr::read(&path).map(|l| read_text(&l)).map_err(|e| e.message()))));
 }
 
+/// A bar that starts hidden can reach the edge before it has ever been measured.
+fn needs_initial_space(bar: &Bar) -> bool {
+    if bar.disk != DiskShows::Free || bar.zone(Island::Disk).is_none() {
+        return false;
+    }
+    bar.hide != Hide::Never || bar.all_screens && bar.screens.iter().any(|(key, s)| !s.off && bar.hide_on(key) != Hide::Never && bar.is_on(Island::Disk, key))
+}
+
 /// Measures the computer when asked. `None`: nobody looks any more.
-pub fn stats(link: &Link) -> Sender<Option<os::stats::Ask>> {
+pub fn stats(link: &Link, bar: &Bar) -> Sender<Option<os::stats::Ask>> {
     let (tx, rx) = channel::<Option<os::stats::Ask>>();
     let link = link.clone();
+    let initial_space = needs_initial_space(bar);
     thread("stats", move || {
+        // Use this worker so the first reading can never overtake a newer scan.
+        // A hidden bar needs no open counters or polling after this one lookup.
+        if initial_space {
+            link.send(Msg::InitialDisks(os::stats::disks()));
+        }
         let mut s = os::stats::Sampler::default();
         while let Ok(mut ask) = rx.recv() {
             while let Ok(next) = rx.try_recv() {
@@ -909,6 +925,33 @@ pub fn load_settings(link: &Link) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_hideable_free_space_meter_needs_a_startup_reading() {
+        use smooth_core::config::Zone;
+        let mut bar = Bar { disk: DiskShows::Free, hide: Hide::Never, ..Default::default() };
+        bar.put(Island::Disk, Some(Zone::Left));
+        assert!(!needs_initial_space(&bar));
+        bar.on_screen("second", |s| s.hide = Some(Hide::Covered));
+        assert!(needs_initial_space(&bar));
+        bar.all_screens = false;
+        assert!(!needs_initial_space(&bar));
+        bar.all_screens = true;
+        bar.on_screen("second", |s| s.off = true);
+        assert!(!needs_initial_space(&bar));
+        bar.on_screen("second", |s| s.off = false);
+        bar.on_screen("second", |s| s.without.push(Island::Disk));
+        assert!(!needs_initial_space(&bar));
+        for hide in [Hide::Covered, Hide::Always] {
+            bar.hide = hide;
+            assert!(needs_initial_space(&bar));
+        }
+        bar.disk = DiskShows::Activity;
+        assert!(!needs_initial_space(&bar));
+        bar.disk = DiskShows::Free;
+        bar.put(Island::Disk, None);
+        assert!(!needs_initial_space(&bar));
+    }
 
     #[test]
     fn saved_images_include_the_last_pixel_and_compare_before_reuse() {

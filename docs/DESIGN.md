@@ -564,8 +564,9 @@ of a service known for video calls (`core/ics.rs`): a calendar may come from a s
 
 ## Meters
 
-One thread measures the computer, and only while a meter or its panel can be seen: every two seconds for the bar, every second for a panel, every
-five next to a game. The disk meter starts its first check during the 30 ms wait at the edge, before the bar reappears. A pending timer
+One thread measures the computer every two seconds for a visible bar, every second for a panel, every five next to a game. When a bar
+that can hide shows free space, this thread reads the drives once at startup, before other measurements. The disk meter requests a fresh
+check during the 30 ms wait at the edge, before the bar reappears. A pending timer
 rechecks which meters are needed before asking the worker. A sample that skips disks keeps the last drive list. A completed scan replaces it,
 even when no drives remain. While hidden and away from the pointer, the bar keeps no measurement handles open and does no polling.
 

@@ -515,7 +515,7 @@ impl App {
             desks: None,
             light: power::brightness(link.post(Msg::Screens)),
             power: power::schemes(link.post(Msg::Schemes)),
-            stats: jobs::stats(&link),
+            stats: jobs::stats(&link, &st.cfg.bar),
             clips: jobs::clips(&link),
             loader: Loader::new(&link),
         };
@@ -1797,6 +1797,10 @@ impl App {
                     taskbar::cover();
                     self.after(Tick::Cover, 300);
                 }
+            }
+            Msg::InitialDisks(disks) => {
+                st.stats.disks = disks;
+                self.dirty |= topic::DISKS;
             }
             Msg::Stats { now: s, top, disks_read } => {
                 let was = views::bar::meters(st);
