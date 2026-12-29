@@ -427,6 +427,9 @@ panel with the icons. Once a program answers, its ordinary windows are left alon
 another icon, so those are checked one by one. No window is asked more than eight times, so all of this comes to an end. A change to an icon we
 never heard of, which Explorer accepts, brings the icon too if it says enough.
 
+The grid behind the arrow shows as many whole rows as fit. In quick settings the footer keeps its place. If there is too little room above
+the tray, the controls scroll first, then the drives and tray scroll with them. A drop uses the same coordinates as a click after scrolling.
+
 Some messengers let their icon blink when somebody writes, and do nothing else. No message says so, but the picture is blank every other
 time. Twice within 2.5 seconds is blinking (`core/blink.rs`): the app turns amber on the bar like one whose window flashes, and the pill names it if it does so for windows.
 If the app has no window, a click on either is passed on to that icon, because starting some of these programs again gives a second one. When nothing
