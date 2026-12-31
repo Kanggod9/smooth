@@ -106,9 +106,28 @@ pub fn face(xml: &str) -> Option<Face> {
     None
 }
 
-/// Whether it waits for an answer, as a call, an alarm and a reminder do. That takes its buttons.
+/// Whether it needs Windows' buttons. A reminder with only the system dismiss
+/// action can be closed in Smooth. Restoring it would expose the whole stack.
 pub fn asks(xml: &str) -> bool {
-    head(xml).and_then(|t| attr(t, "scenario")).is_some_and(|s| ["alarm", "reminder", "incomingCall"].iter().any(|a| s.eq_ignore_ascii_case(a)))
+    let Some(s) = head(xml).and_then(|t| attr(t, "scenario")) else { return false };
+    if !s.eq_ignore_ascii_case("reminder") {
+        return s.eq_ignore_ascii_case("alarm") || s.eq_ignore_ascii_case("incomingCall");
+    }
+    !sole_action(xml).is_some_and(|a| attr(a, "activationType").as_deref() == Some("system") && attr(a, "arguments").as_deref() == Some("dismiss"))
+}
+/// Accept only a plain actions block containing one button. Extra controls,
+/// implicit system commands or ambiguous markup keep the native banner.
+fn sole_action(xml: &str) -> Option<&str> {
+    let (before, rest) = xml.split_once("<actions")?;
+    if before.contains("<!") || rest.contains("<actions") {
+        return None;
+    }
+    let action = rest.trim_start().strip_prefix('>')?.trim_start().strip_prefix("<action")?;
+    let end = end_of_tag(action)?;
+    let tag = &action[..end];
+    let tail = action[end + 1..].trim_start();
+    let tail = if tag.ends_with('/') { tail } else { tail.strip_prefix("</action>")?.trim_start() };
+    (tag.starts_with(char::is_whitespace) && tail.starts_with("</actions>")).then_some(tag)
 }
 /// What the first tag says about all of it.
 fn head(xml: &str) -> Option<&str> {
@@ -204,19 +223,17 @@ pub fn badge(xml: &str) -> Option<String> {
     }
 }
 
-fn attr(tag: &str, name: &str) -> Option<String> {
-    let mut at = 0;
-    loop {
-        let i = at + tag[at..].find(name)?;
-        at = i + name.len();
-        let Some(v) = tag[at..].trim_start().strip_prefix('=').map(str::trim_start) else { continue };
-        if !tag[..i].ends_with(char::is_whitespace) {
-            continue;
+fn attr(mut tag: &str, name: &str) -> Option<String> {
+    // A label or launch argument can itself contain text like an attribute.
+    while let Some(i) = tag.find(['"', '\'']) {
+        let key = tag[..i].trim_end().strip_suffix('=')?.trim_end();
+        let (value, rest) = tag[i + 1..].split_once(tag.as_bytes()[i] as char)?;
+        if key.strip_suffix(name).is_some_and(|s| s.ends_with(char::is_whitespace)) {
+            return Some(plain(value));
         }
-        let q = v.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-        let v = &v[1..];
-        return Some(plain(&v[..v.find(q)?]));
+        tag = rest;
     }
+    None
 }
 fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -296,6 +313,30 @@ mod tests {
         }
         for x in ["", "<toast", "<toast>", "<toast scenario='default'>", "<toast scenario='urgent'>", "<toasts scenario='alarm'>", "<toast><text scenario='alarm'/></toast>"] {
             assert!(!asks(x), "{x}");
+        }
+    }
+    #[test]
+    fn only_a_system_dismiss_can_be_handled_by_the_pill() {
+        let close = r#"<action content="Close" arguments="dismiss" activationType="system"/>"#;
+        let reminder = |actions: &str| format!(r#"<toast scenario="reminder"><visual/><actions>{actions}</actions></toast>"#);
+        assert!(!asks(&reminder(close)));
+        assert!(!asks(&reminder("\n <action activationType = 'system' content='Fermer' arguments='dismiss'></action>\n")));
+        for other in ["<input id='reply' type='text'/>", "<action activationType='system' arguments='snooze'/>", "<action activationType='protocol' arguments='https://example.org'/>"] {
+            assert!(asks(&reminder(&format!("{close}{other}"))));
+            assert!(asks(&reminder(&format!("{other}{close}"))));
+        }
+        for xml in [
+            reminder("<action arguments='dismiss' content='Close'/>"),
+            reminder("<action activationType='background' arguments='dismiss' content='Close'/>"),
+            reminder(r#"<action content='a activationType="system" arguments="dismiss"' arguments="reply"/>"#),
+            reminder(&format!("<!-- {close} -->")),
+            reminder(&format!("<![CDATA[{close}]]>")),
+            reminder(close).replace("<actions>", "<actions hint-systemCommands='SnoozeAndDismiss'>"),
+            reminder(close).replace("</actions>", "<actions></actions>"),
+            reminder(close).replace("reminder", "alarm"),
+            reminder(close).replace("reminder", "incomingCall"),
+        ] {
+            assert!(asks(&xml), "{xml}");
         }
     }
     #[test]
