@@ -3,13 +3,17 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
-## 0.7.5
+## 0.7.6
 
 ### Timers and notifications
 
 - Search now checks the seconds in a timer. For a minute and a half, enter 1:30 or 90s. Smooth no longer offers a timer for 1:90.
 - After you unlock Windows, a reminder with only a Close button can appear in Smooth even when the message contains XML examples. Snooze and Reply still work through Windows.
 - Smooth keeps text on both sides of hidden instructions in a notification. Comments and examples in the message can no longer change where a click takes you, the sender’s picture or the badge count.
+
+## 0.7.5
+
+Unpublished build. Its fixes are included in 0.7.6.
 
 ## 0.7.4
 
