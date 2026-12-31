@@ -46,6 +46,26 @@ fn texts(xml: &str, values: &[(String, String)]) -> Vec<(String, bool)> {
     }
     out
 }
+/// The name, attributes and remaining XML of each real tag. Comments, processing
+/// instructions and literal text can all contain what looks like another tag.
+fn tags(mut xml: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    std::iter::from_fn(move || loop {
+        let (_, rest) = xml.split_once('<')?;
+        if let Some((body, end)) = [("!--", "-->"), ("?", "?>"), ("![CDATA[", "]]>")].iter().find_map(|(start, end)| Some((rest.strip_prefix(start)?, end))) {
+            xml = body.split_once(end)?.1;
+            continue;
+        }
+        if rest.starts_with('!') {
+            return None;
+        }
+        let end = end_of_tag(rest)?;
+        let tag = &rest[..end];
+        let bare = tag.strip_suffix('/').unwrap_or(tag);
+        let name = bare.split_once(char::is_whitespace).map_or(bare, |(name, _)| name);
+        xml = &rest[end + 1..];
+        return Some((name, &tag[name.len()..], xml));
+    })
+}
 /// What a piece of text says, and what follows it. In CDATA everything is meant as it stands, also what looks like a tag.
 fn text_content(mut s: &str) -> Option<(String, &str)> {
     let mut out = String::new();
@@ -118,11 +138,12 @@ pub fn asks(xml: &str) -> bool {
 /// Accept only a plain actions block containing one button. Extra controls,
 /// implicit system commands or ambiguous markup keep the native banner.
 fn sole_action(xml: &str) -> Option<&str> {
-    let (before, rest) = xml.split_once("<actions")?;
-    if before.contains("<!") || rest.contains("<actions") {
+    let mut blocks = tags(xml).filter(|(name, ..)| *name == "actions");
+    let (_, attrs, rest) = blocks.next()?;
+    if !attrs.trim().is_empty() || blocks.next().is_some() {
         return None;
     }
-    let action = rest.trim_start().strip_prefix('>')?.trim_start().strip_prefix("<action")?;
+    let action = rest.trim_start().strip_prefix("<action")?;
     let end = end_of_tag(action)?;
     let tag = &action[..end];
     let tail = action[end + 1..].trim_start();
@@ -338,6 +359,18 @@ mod tests {
         ] {
             assert!(asks(&xml), "{xml}");
         }
+    }
+    #[test]
+    fn reminder_text_cannot_add_or_hide_buttons() {
+        let close = "<action activationType='system' arguments='dismiss' content='Close'/>";
+        let reply = "<action arguments='reply' content='Reply'/>";
+        for text in ["<![CDATA[Meet at 4 & 5]]>", "<!-- <actions/> -->", "<![CDATA[</visual><actions><action/></actions>]]>", "<?info <actions/> ?>"] {
+            let reminder = |buttons: &str| format!("<toast scenario='reminder'><visual><binding template='ToastGeneric'><text>{text}</text></binding></visual><actions>{buttons}</actions></toast>");
+            assert!(!asks(&reminder(close)), "{text}");
+            assert!(asks(&reminder(reply)), "{text}");
+            assert!(asks(&reminder(&format!("{close}{reply}"))), "{text}");
+        }
+        assert!(asks(&format!("<toast scenario='reminder'><!-- <actions>{close}</actions> --></toast>")));
     }
     #[test]
     fn badges() {
