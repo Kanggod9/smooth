@@ -3,36 +3,35 @@
 /// The words in it, one entry for each piece of text that is not empty. `values` are the names and words
 /// that Windows keeps beside the text, for the places where it only says `{name}`.
 pub fn lines(xml: &str, values: &[(String, String)]) -> Vec<String> {
-    texts(xml, values).into_iter().filter(|(_, source)| !source).map(|(t, _)| t).collect()
+    visual(xml, values).lines
 }
 /// Where it comes from, if it says so apart from the message. Browsers put the address of the website there.
 pub fn source(xml: &str, values: &[(String, String)]) -> Option<String> {
-    let (t, _) = texts(xml, values).into_iter().find(|(_, source)| *source)?;
-    Some(t.strip_prefix("www.").unwrap_or(&t).to_string())
+    visual(xml, values).source
 }
-/// Each piece of text, and whether it is the source.
-fn texts(xml: &str, values: &[(String, String)]) -> Vec<(String, bool)> {
-    let mut out = vec![];
+
+#[derive(Default)]
+pub struct Visual {
+    pub lines: Vec<String>,
+    pub source: Option<String>,
+    pub face: Option<Face>,
+}
+/// Read the visible parts together. A picture written as part of the message
+/// or belonging to a button is never the sender's picture.
+pub fn visual(xml: &str, values: &[(String, String)]) -> Visual {
+    let mut out = Visual::default();
+    let mut picture = None;
     // Buttons and fields come after the visible part.
     let mut rest = xml;
-    while let Some(i) = rest.find('<') {
-        rest = &rest[i + 1..];
-        // Comments, processing instructions and CDATA outside a text element
-        // are not elements, even if they contain something that looks like one.
-        if let Some((body, end)) = [("!--", "-->"), ("?", "?>"), ("![CDATA[", "]]>")].iter().find_map(|(start, end)| Some((rest.strip_prefix(start)?, end))) {
-            let Some((_, tail)) = body.split_once(end) else { break };
-            rest = tail;
-            continue;
-        }
-        if rest.starts_with("/visual") {
+    while let Some((name, tag, after)) = tags(rest).next() {
+        if name == "/visual" || name == "actions" || name == "visual" && tag.ends_with('/') {
             break;
         }
-        let Some(tag) = rest.strip_prefix("text") else { continue };
-        rest = tag;
-        let Some(end) = end_of_tag(rest) else { break };
-        let (tag, after) = (&rest[..end], &rest[end + 1..]);
         rest = after;
-        if tag.ends_with('/') || !tag.is_empty() && !tag.starts_with(char::is_whitespace) {
+        if name == "image" && picture.is_none() && attr(tag, "placement").is_some_and(|p| p.eq_ignore_ascii_case("appLogoOverride")) {
+            picture = Some(tag);
+        }
+        if name != "text" || tag.ends_with('/') {
             continue;
         }
         let Some((text, tail)) = text_content(after) else { break };
@@ -40,11 +39,38 @@ fn texts(xml: &str, values: &[(String, String)]) -> Vec<(String, bool)> {
         let words = value(text.trim(), values).unwrap_or(text.trim());
         if !words.is_empty() {
             // However a file ends its lines, XML has only one way.
-            let source = attr(tag, "placement").is_some_and(|p| p.eq_ignore_ascii_case("attribution"));
-            out.push((words.replace("\r\n", "\n"), source));
+            if attr(tag, "placement").is_some_and(|p| p.eq_ignore_ascii_case("attribution")) {
+                out.source.get_or_insert_with(|| words.strip_prefix("www.").unwrap_or(words).replace("\r\n", "\n"));
+            } else {
+                out.lines.push(words.replace("\r\n", "\n"));
+            }
         }
     }
+    out.face = picture.and_then(|tag| {
+        let path = file(&attr(tag, "src")?)?;
+        Some(Face { path, round: attr(tag, "hint-crop").is_some_and(|c| c.eq_ignore_ascii_case("circle")) })
+    });
     out
+}
+/// The name, attributes and remaining XML of each real tag. Comments, processing
+/// instructions and literal text can all contain what looks like another tag.
+fn tags(mut xml: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    std::iter::from_fn(move || loop {
+        let (_, rest) = xml.split_once('<')?;
+        if let Some((body, end)) = [("!--", "-->"), ("?", "?>"), ("![CDATA[", "]]>")].iter().find_map(|(start, end)| Some((rest.strip_prefix(start)?, end))) {
+            xml = body.split_once(end)?.1;
+            continue;
+        }
+        if rest.starts_with('!') {
+            return None;
+        }
+        let end = end_of_tag(rest)?;
+        let tag = &rest[..end];
+        let bare = tag.strip_suffix('/').unwrap_or(tag);
+        let name = bare.split_once(char::is_whitespace).map_or(bare, |(name, _)| name);
+        xml = &rest[end + 1..];
+        return Some((name, &tag[name.len()..], xml));
+    })
 }
 /// What a piece of text says, and what follows it. In CDATA everything is meant as it stands, also what looks like a tag.
 fn text_content(mut s: &str) -> Option<(String, &str)> {
@@ -57,6 +83,8 @@ fn text_content(mut s: &str) -> Option<(String, &str)> {
         }
         s = if let Some(comment) = tag.strip_prefix("!--") {
             comment.split_once("-->")?.1
+        } else if let Some(instruction) = tag.strip_prefix('?') {
+            instruction.split_once("?>")?.1
         } else if let Some(literal) = tag.strip_prefix("![CDATA[") {
             let (literal, tail) = literal.split_once("]]>")?;
             out.push_str(literal);
@@ -94,16 +122,7 @@ pub struct Face {
 
 /// The picture that stands in for the app's icon, if it is a file on this PC.
 pub fn face(xml: &str) -> Option<Face> {
-    let mut rest = xml;
-    while let Some(i) = rest.find("<image") {
-        rest = &rest[i + 6..];
-        let tag = &rest[..end_of_tag(rest)?];
-        if attr(tag, "placement").is_some_and(|p| p.eq_ignore_ascii_case("appLogoOverride")) {
-            let path = file(&attr(tag, "src")?)?;
-            return Some(Face { path, round: attr(tag, "hint-crop").is_some_and(|c| c.eq_ignore_ascii_case("circle")) });
-        }
-    }
-    None
+    visual(xml, &[]).face
 }
 
 /// Whether it needs Windows' buttons. A reminder with only the system dismiss
@@ -118,11 +137,12 @@ pub fn asks(xml: &str) -> bool {
 /// Accept only a plain actions block containing one button. Extra controls,
 /// implicit system commands or ambiguous markup keep the native banner.
 fn sole_action(xml: &str) -> Option<&str> {
-    let (before, rest) = xml.split_once("<actions")?;
-    if before.contains("<!") || rest.contains("<actions") {
+    let mut blocks = tags(xml).filter(|(name, ..)| *name == "actions");
+    let (_, attrs, rest) = blocks.next()?;
+    if !attrs.trim().is_empty() || blocks.next().is_some() {
         return None;
     }
-    let action = rest.trim_start().strip_prefix('>')?.trim_start().strip_prefix("<action")?;
+    let action = rest.trim_start().strip_prefix("<action")?;
     let end = end_of_tag(action)?;
     let tag = &action[..end];
     let tail = action[end + 1..].trim_start();
@@ -131,8 +151,8 @@ fn sole_action(xml: &str) -> Option<&str> {
 }
 /// What the first tag says about all of it.
 fn head(xml: &str) -> Option<&str> {
-    let rest = &xml[xml.find("<toast")? + 6..];
-    Some(&rest[..end_of_tag(rest)?]).filter(|t| t.starts_with(char::is_whitespace))
+    let (name, tag, _) = tags(xml).next()?;
+    (name == "toast").then_some(tag)
 }
 
 /// What a click on a notification does.
@@ -147,7 +167,9 @@ pub enum Click {
 }
 /// What a click on it does, if it says so.
 pub fn click(xml: &str) -> Option<Click> {
-    let tag = head(xml)?;
+    activation(head(xml)?)
+}
+fn activation(tag: &str) -> Option<Click> {
     let words = attr(tag, "launch").filter(|w| !w.is_empty())?;
     match attr(tag, "activationType").unwrap_or_default().to_ascii_lowercase().as_str() {
         "protocol" => is_link(&words).then_some(Click::Open(words)),
@@ -159,8 +181,8 @@ pub fn click(xml: &str) -> Option<Click> {
 /// notification: they remember which one leads where.
 pub fn click_named(xml: &str, tag: &str) -> Option<Click> {
     // Mostly the first tag says nothing at all.
-    let elsewhere = head(xml).is_some_and(|t| attr(t, "activationType").is_some());
-    click(xml).or_else(|| (xml.contains("<toast") && !elsewhere && tag_words(tag).is_some()).then(|| Click::Named(tag.into())))
+    let toast = head(xml)?;
+    activation(toast).or_else(|| (attr(toast, "activationType").is_none() && tag_words(tag).is_some()).then(|| Click::Named(tag.into())))
 }
 /// How a program made with Electron is told that the notification of this name was clicked. It takes the words apart at
 /// these signs, so a name with one of them would not arrive whole.
@@ -212,8 +234,11 @@ pub fn callers(from: &[&str]) -> String {
 
 /// What to write on the badge of an app: its number, or nothing for a sign that only wants to be noticed. `None`: no badge.
 pub fn badge(xml: &str) -> Option<String> {
-    let rest = &xml[xml.find("<badge")? + 6..];
-    let v = attr(&rest[..end_of_tag(rest)?], "value")?;
+    let (name, tag, _) = tags(xml).next()?;
+    if name != "badge" {
+        return None;
+    }
+    let v = attr(tag, "value")?;
     match v.trim().parse::<u32>() {
         Ok(0) => None,
         Ok(n) if n > 99 => Some("99+".into()),
@@ -340,6 +365,50 @@ mod tests {
         }
     }
     #[test]
+    fn reminder_text_cannot_add_or_hide_buttons() {
+        let close = "<action activationType='system' arguments='dismiss' content='Close'/>";
+        let reply = "<action arguments='reply' content='Reply'/>";
+        for text in ["<![CDATA[Meet at 4 & 5]]>", "<!-- <actions/> -->", "<![CDATA[</visual><actions><action/></actions>]]>", "<?info <actions/> ?>"] {
+            let reminder = |buttons: &str| format!("<toast scenario='reminder'><visual><binding template='ToastGeneric'><text>{text}</text></binding></visual><actions>{buttons}</actions></toast>");
+            assert!(!asks(&reminder(close)), "{text}");
+            assert!(asks(&reminder(reply)), "{text}");
+            assert!(asks(&reminder(&format!("{close}{reply}"))), "{text}");
+        }
+        assert!(asks(&format!("<toast scenario='reminder'><!-- <actions>{close}</actions> --></toast>")));
+    }
+    #[test]
+    fn only_the_real_toast_sets_the_click_and_scenario() {
+        let xml = "<?xml version='1.0'?><!-- <toast launch='old'/> --><toast launch='new' scenario='alarm'/>";
+        assert_eq!(click(xml), Some(Click::Tell("new".into())));
+        assert!(asks(xml));
+        assert_eq!(click_named("<!--<toast/>-->", "abc"), None);
+        assert_eq!(click_named("<toasts/>", "abc"), None);
+        assert_eq!(click_named("<toast/>", "abc"), Some(Click::Named("abc".into())));
+    }
+    #[test]
+    fn literal_images_and_badges_are_ignored() {
+        let picture = r"<image placement='appLogoOverride' src='C:\real.png'/>";
+        let xml = format!(r"<visual><text><![CDATA[<image placement='appLogoOverride' src='C:\sample.png'/>]]></text>{picture}</visual>");
+        assert_eq!(face(&xml).unwrap().path, r"C:\real.png");
+        assert_eq!(face(&format!("<!--{picture}-->")), None);
+        assert_eq!(face(&picture.replace("<image ", "<images ")), None);
+        assert_eq!(face(&format!("<toast><visual/><actions>{picture}</actions></toast>")), None);
+        assert_eq!(badge("<!--<badge value='9'/>--><badge value='3'/>").as_deref(), Some("3"));
+        assert_eq!(badge("<badges value='4'/>"), None);
+    }
+    #[test]
+    fn reads_a_notification_with_its_sender_and_first_source() {
+        let xml = r"<toast><visual><binding>
+            <text>{title}</text><text>One &amp; two</text>
+            <text placement='attribution'>www.example.com</text><text placement='attribution'>Second</text>
+            <image placement='appLogoOverride' src='C:\real.png' hint-crop='circle'/>
+            </binding></visual><actions><text>Reply</text></actions></toast>";
+        let v = visual(xml, &[("title".into(), "New message".into())]);
+        assert_eq!(v.lines, ["New message", "One & two"]);
+        assert_eq!(v.source.as_deref(), Some("example.com"));
+        assert_eq!(v.face, Some(Face { path: r"C:\real.png".into(), round: true }));
+    }
+    #[test]
     fn badges() {
         for (xml, text) in [(r#"<badge value="7"/>"#, "7"), (r#"<?xml version="1.0"?><badge version='1' value='250' />"#, "99+"), (r#"<badge value="newMessage"/>"#, "")] {
             assert_eq!(badge(xml).as_deref(), Some(text));
@@ -380,6 +449,7 @@ mod tests {
         let xml = "<visual><text>A &amp; <![CDATA[</text> &amp; </visual>]]> B</text><text>Next</text></visual><text>Action</text>";
         assert_eq!(lines(xml, &[]), ["A & </text> &amp; </visual> B", "Next"]);
         assert_eq!(lines("<text>One<!-- two --> three</text>", &[]), ["One three"]);
+        assert_eq!(lines("<text>One<?info > </text> ?> three</text>", &[]), ["One three"]);
         assert_eq!(lines("<text>One <b>two</b></text><text>Next</text>", &[]), ["One two", "Next"]);
         assert!(lines("<text><![CDATA[unfinished</text>", &[]).is_empty());
     }
