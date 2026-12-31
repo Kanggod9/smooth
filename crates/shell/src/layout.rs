@@ -486,6 +486,8 @@ mod tests {
             for edge in Edge::ALL.iter().copied() {
                 let (mut ctx, mut st) = screen(w, h);
                 spread(&mut st);
+                // Keep the greeting short. The afternoon one can reach the open panel at 1920 pixels.
+                st.now = 0;
                 st.cfg.bar.edge = edge;
                 for grown in [None, Some((Island::Status, (384.0, 500.0))), Some((Island::Pill, (456.0, 500.0))), Some((Island::Apps, (600.0, 500.0)))] {
                     let v = islands(&st, &sh, &mut ctx, grown);
@@ -511,6 +513,22 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn a_wide_pill_moves_only_far_enough_to_clear_the_status_panel() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1920.0, 1080.0);
+        spread(&mut st);
+        st.cfg.bar.edge = Edge::Bottom;
+        st.cfg.pill.at_rest = AtRest::Words;
+        st.cfg.pill.words = "Good afternoon, everyone".into();
+        let rest = islands(&st, &sh, &mut ctx, None);
+        let open = islands(&st, &sh, &mut ctx, Some((Island::Status, (384.0, 500.0))));
+        assert_eq!(open[0], rest[0]);
+        assert_eq!((open[1].0, open[2].0), (Island::Pill, Island::Disk));
+        assert!(open[1].1.x < rest[1].1.x);
+        assert_eq!(open[1].1.w, rest[1].1.w);
+        assert_eq!(open[1].1.right() + GAP, open[2].1.x);
     }
     #[test]
     fn what_is_clicked_stays_longer_than_what_is_read() {
