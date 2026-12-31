@@ -3,6 +3,14 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.4
+
+### Fewer duplicate banners after unlocking
+
+- With “Hide the banners of Windows” on, a reminder whose only button closes it can appear in Smooth without bringing back the whole stack of Windows banners.
+- Smooth now recognises messages that Windows shows in several groups just after you unlock. The newest eligible message appears in the pill or on the card. The rest stay in Home.
+- Calls, alarms and reminders with controls such as Reply or Snooze still use Windows so you can respond.
+
 ## 0.7.3
 
 ### Notifications after unlocking
