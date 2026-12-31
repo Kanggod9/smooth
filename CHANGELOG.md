@@ -3,6 +3,15 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.3
+
+### Notifications after unlocking
+
+- Smooth checks which messages arrived while Windows was locked. The newest one that is still current and allowed gets its full time on screen when you return. The others stay in Home.
+- With “Hide the banners of Windows” on, Smooth checks for a Windows banner that was already there when you unlocked. Calls, alarms and reminders keep their Windows controls.
+- A tray request with no way to identify its icon can no longer cover a real notification with a stray “a” and “b” alert.
+- Includes the notification timing and Electron click fixes from upstream Smooth 0.7.1.
+
 ## 0.7.2
 
 ### Drive meter on a hidden bar
