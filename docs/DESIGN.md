@@ -526,9 +526,9 @@ says itself how it goes; before that its last message tells. A run nobody has he
 in its memory, so its own notifications are not held back. OpenChamber lets OpenCode do the work, so its sessions are among them.
 
 Windows gives other programs the words of a notification but not its picture. That is in the original text, which Windows keeps in
-`wpndatabase.db`. Everything is read from there: it is opened read-only, with the SQLite that comes with Windows, and only when its size or time, or that
-of its write-ahead log, has changed (`core/looks.rs`). Windows tells when something is written to that folder, so in between there is only one look a minute, for
-those that run out. Asking Windows for the list has it write all of it anew, 280 MB each time with 30 notifications,
+`wpndatabase.db`. Every 1.5 seconds Smooth checks the size and time of the file and its write-ahead log (`core/looks.rs`). It reads the list with
+the SQLite that comes with Windows, in read-only mode, on a change and about once a minute for those that run out. A banner or an unlock can ask
+for a look right away. Asking Windows for the list has it write all of it anew, 280 MB each time with 30 notifications,
 which a program that looks for changes takes for one. So that is only done when reading stops working, once a minute at most, and not again until something other than the
 question itself has changed the file. Then the icon of the app is shown instead of the picture.
 
@@ -539,7 +539,12 @@ New ones show in the pill or on a card in a corner. The card lies below whatever
 screen is only asked when there is something to tell (`platform/privacy.rs`): Windows knows about presentations, screens that show the same, and programs that
 take the picture through it. Those that take it from the graphics card go unnoticed.
 
-All banners of Windows share one window. To hide them, it is moved below the screens each time it shows (`platform/wins.rs`). Windows gives it a new
+While the session is locked, Smooth remembers the ids of new arrivals (`core/banner.rs`). Waking the display alone leaves them pending.
+On unlock a fresh list confirms which are still there. The newest eligible one gets its full time in the pill or on the card.
+The other messages stay in Home. An earlier read cannot confirm a later unlock.
+
+All banners of Windows share one window. To hide them, it is moved below the screens each time it shows (`platform/wins.rs`). On unlock
+the watcher also checks once for a banner that is already visible. Windows gives it a new
 place for the next one, so there is nothing to undo, however Smooth ends. A banner with something to answer keeps its place, and so does one that no
 new notification explains.
 
