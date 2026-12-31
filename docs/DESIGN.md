@@ -524,9 +524,11 @@ On unlock a fresh list confirms which are still there. The newest eligible one g
 The other messages stay in Home. An earlier read cannot confirm a later unlock.
 
 All banners of Windows share one window. To hide them, it is moved below the screens each time it shows (`platform/wins.rs`). On unlock
-the watcher also checks once for a banner that is already visible. Windows gives it a new
-place for the next one, so there is nothing to undo, however Smooth ends. A banner with something to answer keeps its place, and so does one that no
-new notification explains.
+the watcher also checks once for a banner that is already visible. Windows may show the backlog in groups. Each group uses one
+confirmed arrival, for at most five seconds from the fresh read. A second lock cancels any unused matches.
+Windows gives the window a new place for the next banner. A banner with something to answer keeps its place, and so does one
+that no new notification explains. Smooth can dismiss a reminder whose sole button is the system dismiss action. Restoring
+the window for that button would also show every other banner in it.
 
 ## Calendars
 

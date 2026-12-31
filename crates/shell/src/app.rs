@@ -1259,6 +1259,7 @@ impl App {
             Ev::Locked(locked) => {
                 if locked {
                     self.pending_notes.lock();
+                    self.banner.cancel_replay();
                 } else if let Some(round) = self.pending_notes.unlock() {
                     if self.to.notes.is_some() && !self.st.notes_denied {
                         self.to.notes(notify::Cmd::Check(round));
@@ -3007,6 +3008,7 @@ impl App {
         match e {
             notify::Event::Denied => {
                 self.pending_notes.clear();
+                self.banner = Default::default();
                 self.st.notes_denied = true;
             }
             notify::Event::All { notes, new, checked } => {
@@ -3018,7 +3020,7 @@ impl App {
                 let (new, unlocked) = self.pending_notes.receive(self.st.notes.iter().map(|n| n.id), new, checked);
                 let asks = immediate || needs_banner(&new);
                 if unlocked && !new.is_empty() && !asks {
-                    self.banner.replayed(Instant::now());
+                    self.banner.replayed(Instant::now(), new.len());
                 } else if !new.is_empty() {
                     self.banner.told(Instant::now());
                 }
@@ -3596,6 +3598,9 @@ impl App {
             self.st.events.clear();
             jobs::CALENDARS.next();
             self.later(Tick::Calendars, 0);
+        }
+        if was.hides_banners() != now.hides_banners() {
+            self.banner = Default::default();
         }
         if now.reads_notifications() != self.to.notes.is_some() {
             self.pending_notes.clear();
