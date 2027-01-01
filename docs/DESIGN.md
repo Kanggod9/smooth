@@ -544,8 +544,15 @@ On unlock a fresh list confirms which are still there. The newest eligible one g
 The other messages stay in Home. An earlier read cannot confirm a later unlock.
 
 All banners of Windows share one window. To hide them, it is moved below the screens each time it shows (`platform/wins.rs`). On unlock
-the watcher also checks once for a banner that is already visible. Windows may show the backlog in groups. Each group uses one
-confirmed arrival, for at most five seconds from the fresh read. A second lock cancels any unused matches.
+the watcher also checks once for a banner that is already visible. Windows may show the backlog in groups, seconds apart.
+Each group can use one confirmed arrival, including a group already on screen when the list arrives. A new live message can
+explain its own banner in either order, without using a match from the backlog.
+
+One arrival has five seconds to match. For each additional arrival Smooth allows a display interval and a gap, with two seconds
+of leeway for each. It reads the Windows notification duration once (`SPI_GETMESSAGEDURATION`) and uses at least five seconds.
+The deadline starts at the fresh read, never moves and is capped at ten minutes. Clearing the original messages or locking
+again cancels unused matches.
+
 Windows gives the window a new place for the next banner. A banner with something to answer keeps its place, and so does one
 that no new notification explains. Smooth can dismiss a reminder whose sole button is the system dismiss action. Restoring
 the window for that button would also show every other banner in it.
