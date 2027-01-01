@@ -3117,14 +3117,16 @@ impl App {
                 let immediate = self.pending_notes.locked() && needs_banner(&new);
                 let (new, unlocked) = self.pending_notes.receive(self.st.notes.iter().map(|n| n.id), new, checked);
                 let asks = immediate || needs_banner(&new);
-                if unlocked && !new.is_empty() && !asks {
-                    self.banner.replayed(Instant::now(), new.len());
+                let now = Instant::now();
+                self.banner.retain_replay(now, self.st.notes.iter().map(|n| n.id));
+                if unlocked && !new.is_empty() && !asks && wins::NO_BANNERS.load(Relaxed) {
+                    self.banner.replayed(now, &new, wins::banner_duration());
                 } else if !new.is_empty() {
-                    self.banner.told(Instant::now());
+                    self.banner.told(now);
                 }
                 // Even from an app that is muted. The banner may be a moment behind.
                 if asks && !wins::let_banner() {
-                    self.banner.asked(Instant::now());
+                    self.banner.asked(now);
                 }
                 // Pictures of people go when their messages do.
                 let notes = &self.st.notes;

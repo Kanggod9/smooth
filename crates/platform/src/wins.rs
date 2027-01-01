@@ -841,6 +841,13 @@ pub static NO_BANNERS: AtomicBool = AtomicBool::new(false);
 static WATCHER: AtomicU32 = AtomicU32::new(0);
 const CHECK_BANNER: u32 = WM_APP + 1;
 
+/// The accessibility setting for how long Windows displays each notification.
+pub fn banner_duration() -> Duration {
+    let mut seconds = 0u32;
+    let _ = unsafe { SystemParametersInfoW(SPI_GETMESSAGEDURATION, 0, Some(&mut seconds as *mut _ as _), Default::default()) };
+    Duration::from_secs(seconds.into())
+}
+
 /// The desktop may already contain a visible banner when the session unlocks.
 /// Have the hook thread look once, so it can follow further moves as usual.
 pub fn check_banner() {
