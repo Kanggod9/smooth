@@ -53,28 +53,29 @@ impl Pending {
     }
 }
 
+/// Windows can cycle through one stack at a time, with gaps between them.
+/// Only notifications confirmed by the unlock read can account for a stack.
+#[derive(Debug)]
+struct Replay {
+    ids: HashSet<u32>,
+    left: usize,
+    until: Instant,
+}
+
 #[derive(Debug, Default)]
 pub struct Banner {
     shown: Option<Instant>,
     told: Option<Instant>,
     asked: Option<Instant>,
-    /// A confirmed backlog can appear in several groups as the desktop returns.
-    /// Keep the original time and at most one match per remaining notification.
-    unlocked: Option<(Instant, usize)>,
+    unlocked: Option<Replay>,
 }
 impl Banner {
     /// Windows has shown a banner, and it was put away. Is it one that is needed?
     pub fn shown(&mut self, now: Instant) -> bool {
+        // Another stack may have replaced the previous one before its timer fired.
+        self.missed();
         if self.asked.take().is_some_and(|a| now.saturating_duration_since(a) <= BEFORE) {
-            self.shown = None;
             return true;
-        }
-        if let Some((at, left)) = self.unlocked.take() {
-            if now.saturating_duration_since(at) <= Duration::from_secs(5) {
-                self.unlocked = (left > 1).then(|| (at, left - 1));
-                self.shown = None;
-                return false;
-            }
         }
         self.shown = Some(now);
         false
@@ -83,13 +84,29 @@ impl Banner {
     pub fn told(&mut self, now: Instant) {
         self.told = Some(now);
     }
-    /// The banner that arrived before the fresh list consumes one match too.
-    pub fn replayed(&mut self, now: Instant, count: usize) {
-        let mut left = count;
-        if left > 0 && self.shown.take().is_some() {
-            left -= 1;
+    /// Allow the first stack five seconds. For each additional one allow a
+    /// display interval and a gap, with room for the shell to start each.
+    /// Neither later stacks nor new messages can move the deadline.
+    pub fn replayed(&mut self, now: Instant, confirmed: &[u32], display: Duration) {
+        const FIRST: Duration = Duration::from_secs(5);
+        const LIMIT: Duration = Duration::from_secs(10 * 60);
+        let ids: HashSet<_> = confirmed.iter().copied().collect();
+        let extra = ids.len().saturating_sub(1) as u32;
+        let step = (display.clamp(FIRST, LIMIT) + BEFORE) * 2;
+        let until = now + (FIRST + step.saturating_mul(extra)).min(LIMIT);
+        // A stack already put away behind the lock screen counts too.
+        let left = ids.len() - usize::from(!ids.is_empty() && self.shown.take().is_some());
+        self.unlocked = (left > 0).then_some(Replay { ids, left, until });
+    }
+    /// Clearing or expiring the original messages must also end their matches.
+    pub fn retain_replay(&mut self, now: Instant, present: impl Iterator<Item = u32>) {
+        if let Some(r) = &mut self.unlocked {
+            r.ids = present.filter(|id| r.ids.contains(id)).collect();
+            r.left = r.left.min(r.ids.len());
+            if r.left == 0 || now > r.until {
+                self.unlocked = None;
+            }
         }
-        self.unlocked = (left > 0).then_some((now, left));
     }
     pub fn cancel_replay(&mut self) {
         self.unlocked = None;
@@ -100,13 +117,27 @@ impl Banner {
     }
     /// Asked some time after the banner: is it still not known what it was about?
     pub fn missed(&mut self) -> bool {
-        self.shown.take().is_some_and(|s| self.told.is_none_or(|t| t + BEFORE < s))
+        // Let a live notification explain its own banner in either order
+        // before spending a match from the lock screen.
+        let Some(shown) = self.shown.take().filter(|&s| self.told.is_none_or(|t| t + BEFORE < s)) else { return false };
+        if let Some(r) = &mut self.unlocked {
+            if shown <= r.until {
+                r.left -= 1;
+                if r.left == 0 {
+                    self.unlocked = None;
+                }
+                return false;
+            }
+            self.unlocked = None;
+        }
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const DISPLAY: Duration = Duration::from_secs(5);
     #[test]
     fn only_still_present_arrivals_are_announced_once_after_unlock() {
         let mut p = Pending::default();
@@ -151,16 +182,16 @@ mod tests {
         let mut b = Banner::default();
         b.told(start);
         b.shown(at(120));
-        b.replayed(at(121), 1);
+        b.replayed(at(121), &[1], DISPLAY);
         assert!(!b.missed(), "banner first");
         b.shown(at(125));
         assert!(b.missed(), "that notification was already matched");
-        b.replayed(at(300), 1);
+        b.replayed(at(300), &[1], DISPLAY);
         assert!(!b.shown(at(304)));
         assert!(!b.missed(), "read first");
         b.shown(at(305));
         assert!(b.missed(), "other banners still have a fallback");
-        b.replayed(at(400), 1);
+        b.replayed(at(400), &[1], DISPLAY);
         b.shown(at(406));
         assert!(b.missed(), "unmatched unlock did not turn off the fallback");
     }
@@ -169,7 +200,7 @@ mod tests {
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
         let mut b = Banner::default();
-        b.replayed(start, 3);
+        b.replayed(start, &[1, 2, 3], DISPLAY);
         for second in [1, 4, 5] {
             assert!(!b.shown(at(second)));
             assert!(!b.missed(), "confirmed group at {second}s");
@@ -178,25 +209,83 @@ mod tests {
         assert!(b.missed(), "no more confirmed messages");
 
         b.shown(at(19));
-        b.replayed(at(20), 2);
+        b.replayed(at(20), &[1, 2], DISPLAY);
         assert!(!b.missed());
         b.shown(at(24));
         assert!(!b.missed());
         b.shown(at(25));
         assert!(b.missed(), "the early group counted");
 
-        b.replayed(at(30), 5);
+        b.replayed(at(30), &[1, 2, 3, 4, 5], DISPLAY);
         b.told(at(31));
-        b.shown(at(34));
+        b.shown(at(90));
         assert!(!b.missed(), "a live message did not cancel the backlog");
-        b.shown(at(36));
+        b.shown(at(92));
         assert!(b.missed(), "the last match did not extend the deadline");
+    }
+    #[test]
+    fn later_stacks_can_arrive_more_than_a_minute_after_unlock() {
+        let start = Instant::now();
+        let mut b = Banner::default();
+        b.shown(start);
+        b.replayed(start, &[1, 2, 3, 4, 5, 6, 7, 8], DISPLAY);
+        for ms in [6300, 24400, 54400, 60600, 66800, 73000, 79200] {
+            assert!(!b.shown(start + Duration::from_millis(ms)));
+            assert!(!b.missed(), "returned the stack at {ms}ms");
+        }
+        b.shown(start + Duration::from_secs(80));
+        assert!(b.missed(), "no ninth notification was confirmed");
+    }
+    #[test]
+    fn an_interleaved_live_banner_does_not_use_up_a_late_match() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut b = Banner::default();
+        b.replayed(start, &[1, 2], DISPLAY);
+        b.shown(start);
+        assert!(!b.missed());
+        b.told(at(3));
+        b.shown(at(4));
+        assert!(!b.missed());
+        b.shown(at(7));
+        b.told(at(8));
+        assert!(!b.missed());
+        b.shown(at(11));
+        assert!(!b.missed());
+        b.shown(at(12));
+        assert!(b.missed());
+    }
+    #[test]
+    fn only_original_ids_can_keep_an_unlock_alive() {
+        let start = Instant::now();
+        let mut b = Banner::default();
+        b.replayed(start, &[1, 2, 3], DISPLAY);
+        b.retain_replay(start, [2, 4, 5].into_iter());
+        b.retain_replay(start, [1, 2, 3, 4, 5].into_iter());
+        b.shown(start);
+        b.shown(start);
+        assert!(b.missed(), "only one match, even with two quick stacks");
+        b.replayed(start, &[1, 2], DISPLAY);
+        b.retain_replay(start, [3, 4].into_iter());
+        b.shown(start);
+        assert!(b.missed(), "all original messages were cleared");
+    }
+    #[test]
+    fn longer_windows_display_times_are_respected_but_bounded() {
+        let start = Instant::now();
+        let mut b = Banner::default();
+        b.replayed(start, &[1, 2], Duration::from_secs(60));
+        b.shown(start + Duration::from_secs(61));
+        assert!(!b.missed());
+        b.replayed(start, &[1, 2, 3], Duration::MAX);
+        b.shown(start + Duration::from_secs(601));
+        assert!(b.missed());
     }
     #[test]
     fn replay_never_overrides_an_action_or_survives_another_lock() {
         let start = Instant::now();
         let mut b = Banner::default();
-        b.replayed(start, 3);
+        b.replayed(start, &[1, 2, 3], DISPLAY);
         b.asked(start);
         assert!(b.shown(start));
         assert!(!b.missed());
@@ -204,7 +293,7 @@ mod tests {
         b.shown(start);
         assert!(b.missed());
         b.shown(start);
-        b.replayed(start, 0);
+        b.replayed(start, &[], DISPLAY);
         assert!(b.missed(), "empty read cannot explain a banner");
     }
     #[test]
