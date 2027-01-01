@@ -3,6 +3,12 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.7
+
+### Notifications after unlock
+
+With **Hide the banners of Windows** on, later messages in a queue no longer start appearing in Windows just because the first five seconds have passed. Smooth shows the newest eligible message once and keeps the others in Home. Calls, alarms and reminders that need a response still use Windows.
+
 ## 0.7.6
 
 ### Timers and notifications
