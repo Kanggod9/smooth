@@ -82,6 +82,8 @@ pub struct Sampler {
     top_at: Option<Instant>,
     cards: Cards,
     utility: Option<Utility>,
+    /// As they were when somebody last looked.
+    disks: Vec<Disk>,
 }
 
 fn ft(t: FILETIME) -> u64 {
@@ -119,6 +121,13 @@ impl Utility {
 }
 
 impl Sampler {
+    /// Read just the selected drive before the first reveal. Seed the same
+    /// cache used by regular samples so a CPU-only sample keeps this reading.
+    pub fn initial_disks(&mut self, wanted: &str) -> Vec<Disk> {
+        self.disks = select_disks(drive_letters().collect(), wanted, |l| if drive_type(l) == FIXED { disk(l) } else { None });
+        self.disks.clone()
+    }
+
     pub fn sample(&mut self, ask: &Ask) -> Stats {
         let (idle, total) = cpu_times();
         let (di, dt) = (idle.saturating_sub(self.cpu.0), total.saturating_sub(self.cpu.1));
@@ -137,12 +146,14 @@ impl Sampler {
         let now = Instant::now();
         let secs = self.net_at.replace(now).map_or(0.0, |at| (now - at).as_secs_f64());
         let (down, up) = self.net.speed(traffic, secs);
-        let mut list = if ask.disks { disks() } else { vec![] };
+        // An island that had no room for a moment comes back with what it showed, not with 0 KB.
+        let mut list = if ask.disks { disks() } else { std::mem::take(&mut self.disks) };
         if ask.disk_activity && !list.is_empty() {
             self.activity(&mut list);
         } else {
             self.drives.clear();
         }
+        self.disks = list.clone();
         let gpus = if ask.gpu {
             self.cards.sample(ask.celsius, &ask.card)
         } else {
@@ -350,12 +361,6 @@ pub(crate) fn fixed() -> Vec<char> {
 pub fn disks() -> Vec<Disk> {
     fixed().into_iter().filter_map(disk).collect()
 }
-/// A second drive can take seconds to respond. For the first reading of a
-/// hidden bar only touch the drives needed for its number. Regular samples
-/// still fill in the whole list for the drive picker and panel.
-pub fn initial_disks(wanted: &str) -> Vec<Disk> {
-    select_disks(drive_letters().collect(), wanted, |l| if drive_type(l) == FIXED { disk(l) } else { None })
-}
 fn select_disks(mut letters: Vec<char>, wanted: &str, read: impl FnMut(char) -> Option<Disk>) -> Vec<Disk> {
     if wanted == Bar::ALL_DRIVES {
         return letters.into_iter().filter_map(read).collect();
@@ -483,5 +488,16 @@ mod tests {
         let out = s.sample(&Ask::default());
         assert!(out.disks.is_empty());
         assert!(s.drives.is_empty());
+    }
+    #[test]
+    fn disks_nobody_looks_at_keep_their_last_reading() {
+        let seen = vec![Disk { letter: 'C', free: 5 << 30, total: 9 << 30, ..Default::default() }];
+        let mut s = Sampler { disks: seen.clone(), ..Default::default() };
+        // Twice: the reading is not handed out once and then lost.
+        for _ in 0..2 {
+            assert_eq!(s.sample(&Ask::default()).disks, seen);
+        }
+        // Looked at again, they are read anew, and a drive that is gone is gone.
+        assert!(s.sample(&Ask { disks: true, ..Default::default() }).disks.iter().all(|d| d.total != 9 << 30));
     }
 }
