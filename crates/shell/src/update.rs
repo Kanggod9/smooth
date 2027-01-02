@@ -221,6 +221,7 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
             return;
         }
         smooth_platform::wins::end(pid);
+        guard::ended(pid, Duration::from_secs(5));
     }
     let start = || Command::new(&exe).args(args).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
     // The staged file had to be unlocked for the rename. Verify it again at its final path.
@@ -231,6 +232,7 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
         None if win::there() => true,
         None => {
             let _ = p.kill();
+            let _ = p.wait();
             false
         }
     });
@@ -239,7 +241,7 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
     }
     // Its guard may still be busy with the taskbar, so the file can be renamed but not deleted.
     let _ = std::fs::remove_file(new(&exe));
-    if std::fs::rename(&exe, new(&exe)).and_then(|_| std::fs::rename(&me, &exe)).is_ok() {
+    if std::fs::rename(&exe, new(&exe)).and_then(|_| std::fs::rename(&me, &exe).inspect_err(|_| drop(std::fs::rename(new(&exe), &exe)))).is_ok() {
         let mut m: Memory = store::load(&memory_file());
         m.failed = version.into();
         let _ = store::save(&memory_file(), &m);

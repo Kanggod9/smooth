@@ -9,7 +9,7 @@ use smooth_core::i18n::tr;
 use smooth_core::ics::{self, Event};
 use smooth_core::lyrics::{self, Song};
 use smooth_core::removal::Remove;
-use smooth_core::stash::{is_shot, read_text, Picture, StashKind};
+use smooth_core::stash::{is_shot, picture_sums, read_text, Picture, StashKind};
 use smooth_core::usage::{self, Plan};
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
@@ -70,11 +70,7 @@ pub enum Msg {
     Windows(os::wins::Change),
     /// Free space for the first reveal, before periodic measurements start.
     InitialDisks(Vec<os::stats::Disk>),
-    Stats {
-        now: os::stats::Stats,
-        top: Option<Vec<os::stats::Process>>,
-        disks_read: bool,
-    },
+    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
     Copied(Copied),
     /// Pictures dropped on the bar that were no files, and the text that came with them.
     Brought(Vec<Copied>, Option<String>),
@@ -225,7 +221,13 @@ pub fn clips(link: &Link) -> Sender<()> {
                 continue;
             }
             // Asked first: the program may be gone once its picture has been read.
-            let from = os::clipboard::owner_program().unwrap_or_default();
+            let mut from = os::clipboard::owner_program().unwrap_or_default();
+            // The Snipping Tool gives up saving its file when somebody opens the clipboard before it is done.
+            if is_shot(&from, os::keys::since_snip()) {
+                os::clipboard::settle();
+                // Something else may have been copied meanwhile.
+                from = os::clipboard::owner_program().unwrap_or(from);
+            }
             let shot = || is_shot(&from, os::keys::since_snip());
             let plain = |kind| Some(Copied { kind, picture: None, small: None });
             let c = os::clipboard::read_changed(reader, &mut sequence).and_then(|c| match c {
@@ -269,12 +271,13 @@ fn keep_picture(link: &Link, p: &Pixels, png: Option<&[u8]>, shot: bool) -> Opti
 
 /// Keep the previous index for looking up old pictures. Mix in both dimensions and every
 /// trailing byte for new ones. Neither index is proof of equality.
-fn picture_ids(p: &Pixels) -> (u64, u64) {
+fn picture_ids(p: &Pixels) -> (u64, u64, Option<u64>) {
     let mix = |h: u64, n: u64| (h.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
-    let (words, rest) = p.bgra.as_chunks::<8>();
-    let old = words.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| mix(h, u64::from_le_bytes(*c)));
+    let (upstream, old) = picture_sums(p.w, p.h, &p.bgra);
+    let (_, rest) = p.bgra.as_chunks::<8>();
     let size = (u64::from(p.w) << 32) | u64::from(p.h);
-    (rest.iter().fold(mix(old, size), |h, &b| mix(h, u64::from(b))), old)
+    let sum = rest.iter().fold(mix(old, size), |h, &b| mix(h, u64::from(b)));
+    (sum, old, (upstream != old).then_some(upstream))
 }
 
 fn save_picture(dir: &Path, p: &Pixels, png: Option<&[u8]>, shot: bool) -> std::io::Result<(PathBuf, usize)> {
@@ -286,9 +289,9 @@ fn save_picture(dir: &Path, p: &Pixels, png: Option<&[u8]>, shot: bool) -> std::
     if !os::vault::ordinary(dir, true) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let (sum, old) = picture_ids(p);
+    let (sum, old, other) = picture_ids(p);
     // An unreadable file or a hash collision must never replace an earlier picture.
-    for id in std::iter::once(old).chain((0..32).map(|n| sum.wrapping_add(n))) {
+    for id in std::iter::once(old).chain(other).chain((0..32).map(|n| sum.wrapping_add(n))) {
         let folder = dir.join(format!("{id:016x}"));
         let legacy = folder.with_extension("png");
         let matches = |path: &Path| {
@@ -320,7 +323,7 @@ fn save_picture(dir: &Path, p: &Pixels, png: Option<&[u8]>, shot: bool) -> std::
             }
             continue;
         }
-        if id == old && old != sum || legacy.exists() {
+        if (id == old || Some(id) == other) && id != sum || legacy.exists() {
             continue;
         }
         let bytes = png.map_or_else(|| os::image::png(p).map_err(io::Error::other), |b| Ok(b.to_vec()))?;
@@ -363,10 +366,10 @@ pub fn stats(link: &Link, bar: &Bar) -> Sender<Option<os::stats::Ask>> {
     thread("stats", move || {
         // Use this worker so the first reading can never overtake a newer scan.
         // A hidden bar needs no open counters or polling after this one lookup.
-        if let Some(drive) = initial_drive {
-            link.send(Msg::InitialDisks(os::stats::initial_disks(&drive)));
-        }
         let mut s = os::stats::Sampler::default();
+        if let Some(drive) = initial_drive {
+            link.send(Msg::InitialDisks(s.initial_disks(&drive)));
+        }
         while let Ok(mut ask) = rx.recv() {
             while let Ok(next) = rx.try_recv() {
                 ask = next;
@@ -383,7 +386,7 @@ pub fn stats(link: &Link, bar: &Bar) -> Sender<Option<os::stats::Ask>> {
                     None
                 }
             };
-            link.send(Msg::Stats { now, top: list, disks_read: ask.disks });
+            link.send(Msg::Stats(now, list));
         }
     });
     tx
@@ -752,10 +755,10 @@ struct Page {
 /// A page, asked for at most every five minutes.
 fn fetched(url: &str) -> String {
     static KEPT: Mutex<Vec<Page>> = Mutex::new(vec![]);
-    kept(&KEPT, url, || os::web::get(url).unwrap_or_default())
+    kept(&KEPT, url, || os::web::get(url).ok())
 }
 /// Nobody waits for a page that somebody else is fetching: a server may take very long, and the other limits have nothing to do with it.
-fn kept(pages: &Mutex<Vec<Page>>, url: &str, get: impl FnOnce() -> String) -> String {
+fn kept(pages: &Mutex<Vec<Page>>, url: &str, get: impl FnOnce() -> Option<String>) -> String {
     {
         let mut pages = pages.lock().unwrap();
         match pages.iter_mut().find(|p| p.url == url) {
@@ -764,11 +767,20 @@ fn kept(pages: &Mutex<Vec<Page>>, url: &str, get: impl FnOnce() -> String) -> St
             None => pages.push(Page { url: url.into(), text: String::new(), at: None }),
         }
     }
-    let text = get();
-    if let Some(p) = pages.lock().unwrap().iter_mut().find(|p| p.url == url) {
-        (p.text, p.at) = (text.clone(), Some(Instant::now()));
+    let got = get();
+    let mut pages = pages.lock().unwrap();
+    match got {
+        Some(text) => {
+            if let Some(p) = pages.iter_mut().find(|p| p.url == url) {
+                (p.text, p.at) = (text.clone(), Some(Instant::now()));
+            }
+            text
+        }
+        None => {
+            pages.retain(|p| p.url != url);
+            String::new()
+        }
     }
-    text
 }
 type Dated = (std::time::SystemTime, PathBuf);
 fn orca_file() -> Option<Dated> {
@@ -821,17 +833,7 @@ fn codex_home() -> Option<PathBuf> {
 }
 fn codex(root: PathBuf, since: Option<i64>) -> Option<Plan> {
     use std::io::{Read, Seek, SeekFrom};
-    // Year, month, day: the newest folders are the last ones by name.
-    let newest = |p: &PathBuf| {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        v.sort();
-        v.reverse();
-        v
-    };
-    let days = newest(&root).into_iter().take(2).flat_map(|y| newest(&y).into_iter().take(2)).flat_map(|m| newest(&m).into_iter().take(4));
-    let mut files: Vec<_> = days.take(6).flat_map(|d| newest(&d)).filter_map(|f| Some((age(&f)?, f))).collect();
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.truncate(12);
+    let files = usage::codex_files(&root);
     // Nothing has to be read again while none of them has grown.
     type Seen = (Option<i64>, Vec<(PathBuf, u64)>);
     static KEPT: Mutex<Option<(Seen, Option<Plan>)>> = Mutex::new(None);
@@ -955,6 +957,7 @@ mod tests {
 
     #[test]
     fn saved_images_include_the_last_pixel_and_compare_before_reuse() {
+        use smooth_core::stash::picture_sum;
         use std::fs;
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
@@ -991,8 +994,54 @@ mod tests {
         assert_eq!(save(&legacy), path);
         assert!(os::vault::sealed(&fs::read(&path).unwrap()));
         assert_ne!(save(&picture(5, 1, 3)), path);
+        let upstream = picture(7, 1, 8);
+        let folder = dir.join(format!("{:016x}", picture_sum(upstream.w, upstream.h, &upstream.bgra)));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("Picture 2027-01-02 123456.png");
+        let unrelated = folder.join("Picture 2027.png");
+        let png = os::image::png(&upstream).unwrap();
+        fs::write(&unrelated, &png).unwrap();
+        fs::write(&path, &png).unwrap();
+        assert_eq!(save(&upstream), path);
+        assert!(os::vault::sealed(&fs::read(path).unwrap()));
+        assert_eq!(fs::read(unrelated).unwrap(), png);
         fs::remove_dir_all(dir).unwrap();
         unsafe { CoUninitialize() };
+    }
+
+    #[test]
+    fn codex_finds_a_resumed_session_in_an_old_folder() {
+        use std::fs::{create_dir, create_dir_all, File};
+        use std::io::Write;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("smooth-codex-{}-{now}", std::process::id()));
+        create_dir(&root).unwrap();
+        let session = |day: &str, at: u64| {
+            let dir = root.join(day);
+            create_dir_all(&dir).unwrap();
+            let mut file = File::options().create(true).append(true).open(dir.join("rollout-test.jsonl")).unwrap();
+            writeln!(file, r#"{{"timestamp":{at},"payload":{{"rate_limits":{{"primary":{{"used_percent":25}}}}}}}}"#).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(at)).unwrap();
+        };
+        // The twelve newest files already fill the reader's budget.
+        for day in 1..=12 {
+            session(&format!("2026/03/{day:02}"), 100 + day);
+        }
+        session("2025/01/01", 50);
+        let before = codex(root.clone(), None);
+        session("2025/01/01", 200);
+        session("backup/01/01", 300);
+        let files = usage::codex_files(&root);
+        let after = codex(root.clone(), None);
+        let switched = codex(root.clone(), Some(200));
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(before.unwrap().seen, 112);
+        assert_eq!(files.len(), 12);
+        assert_eq!(files[0].0, 200);
+        assert_eq!(after.unwrap().seen, 200);
+        assert!(switched.is_none());
     }
 
     #[test]
@@ -1035,9 +1084,9 @@ mod tests {
         let pages = Mutex::new(vec![]);
         kept(&pages, "slow", || {
             // While this one is still on its way.
-            assert_eq!(kept(&pages, "quick", || "b".into()), "b");
+            assert_eq!(kept(&pages, "quick", || Some("b".into())), "b");
             assert_eq!(kept(&pages, "slow", || unreachable!("asked for twice")), "");
-            "a".into()
+            Some("a".into())
         });
         for (url, text) in [("slow", "a"), ("quick", "b")] {
             assert_eq!(kept(&pages, url, || unreachable!("asked for again too soon")), text);
@@ -1046,7 +1095,7 @@ mod tests {
         pages.lock().unwrap()[0].at = Instant::now().checked_sub(std::time::Duration::from_secs(300));
         let text = kept(&pages, "slow", || {
             assert_eq!(kept(&pages, "slow", || unreachable!("asked for twice")), "a");
-            "c".into()
+            Some("c".into())
         });
         assert_eq!(text, "c");
     }

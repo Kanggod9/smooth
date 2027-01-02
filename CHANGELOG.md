@@ -3,6 +3,19 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.8
+
+### Windows and the taskbar
+
+This release brings the fixes from Smooth 0.7.2 into the fork. Windows return to the front more reliably, and the bar recovers after unlocking or leaving a full-screen app.
+
+- Several icons from one app can be pinned separately. Smooth keeps replacement icons in place and still finds icons registered by a second window. Crowded tray rows remain scrollable.
+- The disk island keeps its last reading and requests the first reading before a hidden bar opens. The islands start moving together at the screen edge.
+- With **Hide the banners of Windows** on, Smooth continues to handle messages queued while locked. Calls, alarms and reminders that need a response keep their Windows controls.
+- Clearing clipboard history after a search clears only the entries shown. Saved pictures and private settings keep the fork’s protection.
+
+Updates continue to come from Kanggod9/smooth and require the same publisher signature.
+
 ## 0.7.7
 
 ### Notifications after unlock

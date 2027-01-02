@@ -212,6 +212,14 @@ fn is_link(s: &str) -> bool {
     named && !["file", "shell", "search", "search-ms", "ms-msdt"].iter().any(|n| scheme.eq_ignore_ascii_case(n))
 }
 
+/// The app id behind a notification, matching exact id, dotted child id, or display name regardless of letter case.
+pub fn sender<'a>(id: &'a str, name: &str, apps: &[(&'a str, &'a str)]) -> &'a str {
+    let under = |a: &str| id.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
+    let app = apps.iter().find(|(a, _)| *a == id).or_else(|| apps.iter().filter(|(a, _)| under(a)).max_by_key(|(a, _)| a.len()));
+    let name = (!name.is_empty()).then(|| name.to_lowercase());
+    app.or_else(|| name.as_deref().and_then(|want| apps.iter().find(|(_, n)| n.to_lowercase() == want))).map_or(id, |(a, _)| *a)
+}
+
 /// Those of one sender together, as places in the list, which has the newest first. Whoever sent something last comes first.
 pub fn groups<K: PartialEq>(from: &[K]) -> Vec<Vec<usize>> {
     let mut out: Vec<Vec<usize>> = vec![];
@@ -248,17 +256,31 @@ pub fn badge(xml: &str) -> Option<String> {
     }
 }
 
-fn attr(mut tag: &str, name: &str) -> Option<String> {
-    // A label or launch argument can itself contain text like an attribute.
-    while let Some(i) = tag.find(['"', '\'']) {
-        let key = tag[..i].trim_end().strip_suffix('=')?.trim_end();
-        let (value, rest) = tag[i + 1..].split_once(tag.as_bytes()[i] as char)?;
-        if key.strip_suffix(name).is_some_and(|s| s.ends_with(char::is_whitespace)) {
-            return Some(plain(value));
+fn attr(tag: &str, name: &str) -> Option<String> {
+    // Most callers give only the portion after the element's name; the manifest
+    // lookup also includes that name. Read complete quoted values before looking
+    // at the next attribute, so text inside them never becomes another attribute.
+    let mut rest = if tag.starts_with(char::is_whitespace) { tag } else { &tag[tag.find(char::is_whitespace)?..] };
+    loop {
+        rest = rest.trim_start();
+        let end = rest.find(|c: char| c.is_whitespace() || c == '=')?;
+        let key = &rest[..end];
+        if key.is_empty() {
+            return None;
         }
-        tag = rest;
+        let value = rest[end..].trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let value = &value[1..];
+        let i = value.find(quote)?;
+        if key == name {
+            return Some(plain(&value[..i]));
+        }
+        rest = &value[i + 1..];
+        // A following attribute must be separated by whitespace.
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
     }
-    None
 }
 fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -322,6 +344,16 @@ mod tests {
         assert_eq!(source(xml, &[]).as_deref(), Some("actual source"));
     }
     #[test]
+    fn attribute_words_inside_values_are_not_attributes() {
+        let xml = r#"<toast><visual><binding><text lang="example placement='attribution'">Message</text><text placement="attribution">Origin</text></binding></visual></toast>"#;
+        assert_eq!(lines(xml, &[]), ["Message"]);
+        assert_eq!(source(xml, &[]).as_deref(), Some("Origin"));
+        let xml = r#"<image alt="Pic placement='appLogoOverride'" placement="hero" src="C:/hero.png"/><image alt="A hint-crop='circle'" src="C:/profile.png" placement='appLogoOverride'/>"#;
+        assert_eq!(face(xml), Some(Face { path: "C:\\profile.png".into(), round: false }));
+        assert_eq!(attr(r#" other="x name='not it'" name = 'real &amp; value'"#, "name").as_deref(), Some("real & value"));
+        assert_eq!(attr(r#" other='x name="not it"'"#, "name"), None);
+    }
+    #[test]
     fn names_those_who_wrote_the_most() {
         assert_eq!(callers(&["Chat", "Mail", "Mail", "Shop", "News", "Mail"]), "Mail 3 · Chat · Shop");
         assert_eq!(callers(&[]), "");
@@ -375,38 +407,6 @@ mod tests {
             assert!(asks(&reminder(&format!("{close}{reply}"))), "{text}");
         }
         assert!(asks(&format!("<toast scenario='reminder'><!-- <actions>{close}</actions> --></toast>")));
-    }
-    #[test]
-    fn only_the_real_toast_sets_the_click_and_scenario() {
-        let xml = "<?xml version='1.0'?><!-- <toast launch='old'/> --><toast launch='new' scenario='alarm'/>";
-        assert_eq!(click(xml), Some(Click::Tell("new".into())));
-        assert!(asks(xml));
-        assert_eq!(click_named("<!--<toast/>-->", "abc"), None);
-        assert_eq!(click_named("<toasts/>", "abc"), None);
-        assert_eq!(click_named("<toast/>", "abc"), Some(Click::Named("abc".into())));
-    }
-    #[test]
-    fn literal_images_and_badges_are_ignored() {
-        let picture = r"<image placement='appLogoOverride' src='C:\real.png'/>";
-        let xml = format!(r"<visual><text><![CDATA[<image placement='appLogoOverride' src='C:\sample.png'/>]]></text>{picture}</visual>");
-        assert_eq!(face(&xml).unwrap().path, r"C:\real.png");
-        assert_eq!(face(&format!("<!--{picture}-->")), None);
-        assert_eq!(face(&picture.replace("<image ", "<images ")), None);
-        assert_eq!(face(&format!("<toast><visual/><actions>{picture}</actions></toast>")), None);
-        assert_eq!(badge("<!--<badge value='9'/>--><badge value='3'/>").as_deref(), Some("3"));
-        assert_eq!(badge("<badges value='4'/>"), None);
-    }
-    #[test]
-    fn reads_a_notification_with_its_sender_and_first_source() {
-        let xml = r"<toast><visual><binding>
-            <text>{title}</text><text>One &amp; two</text>
-            <text placement='attribution'>www.example.com</text><text placement='attribution'>Second</text>
-            <image placement='appLogoOverride' src='C:\real.png' hint-crop='circle'/>
-            </binding></visual><actions><text>Reply</text></actions></toast>";
-        let v = visual(xml, &[("title".into(), "New message".into())]);
-        assert_eq!(v.lines, ["New message", "One & two"]);
-        assert_eq!(v.source.as_deref(), Some("example.com"));
-        assert_eq!(v.face, Some(Face { path: r"C:\real.png".into(), round: true }));
     }
     #[test]
     fn badges() {
@@ -464,6 +464,41 @@ mod tests {
         assert_eq!(lines(&of(&own), &values), own);
         assert_eq!(lines(&of(&["{title}"]), &[]), ["{title}"]);
         assert_eq!(source(r#"<text placement="attribution">{title}</text>"#, &values).as_deref(), Some("Ola & {body}"));
+    }
+    #[test]
+    fn only_the_real_toast_sets_the_click_and_scenario() {
+        let xml = "<?xml version='1.0'?><!-- <toast launch='old'/> --><toast launch='new' scenario='alarm'/>";
+        assert_eq!(click(xml), Some(Click::Tell("new".into())));
+        assert!(asks(xml));
+        assert_eq!(click_named("<!--<toast/>-->", "abc"), None);
+        assert_eq!(click_named("<toasts/>", "abc"), None);
+        assert_eq!(click_named("<toast/>", "abc"), Some(Click::Named("abc".into())));
+    }
+    #[test]
+    fn literal_images_are_ignored() {
+        let picture = r"<image placement='appLogoOverride' src='C:\real.png'/>";
+        let xml = format!(r"<visual><text><![CDATA[<image placement='appLogoOverride' src='C:\sample.png'/>]]></text>{picture}</visual>");
+        assert_eq!(face(&xml).unwrap().path, r"C:\real.png");
+        assert_eq!(face(&format!("<!--{picture}-->")), None);
+        assert_eq!(face(&picture.replace("<image ", "<images ")), None);
+        assert_eq!(face(&format!("<toast><visual/><actions>{picture}</actions></toast>")), None);
+    }
+    #[test]
+    fn the_value_comes_from_the_real_badge() {
+        assert_eq!(badge("<!--<badge value='9'/>--><badge value='3'/>").as_deref(), Some("3"));
+        assert_eq!(badge("<badges value='4'/>"), None);
+    }
+    #[test]
+    fn reads_a_notification_with_its_sender_and_first_source() {
+        let xml = r"<toast><visual><binding>
+            <text>{title}</text><text>One &amp; two</text>
+            <text placement='attribution'>www.example.com</text><text placement='attribution'>Second</text>
+            <image placement='appLogoOverride' src='C:\real.png' hint-crop='circle'/>
+            </binding></visual><actions><text>Reply</text></actions></toast>";
+        let v = visual(xml, &[("title".into(), "New message".into())]);
+        assert_eq!(v.lines, ["New message", "One & two"]);
+        assert_eq!(v.source.as_deref(), Some("example.com"));
+        assert_eq!(v.face, Some(Face { path: r"C:\real.png".into(), round: true }));
     }
     #[test]
     fn finds_who_wrote() {
@@ -538,6 +573,16 @@ mod tests {
         }
         assert_eq!(session(app, &format!("session-local_{}", "a".repeat(65))), None);
         assert_eq!(session("Other_app!App", "session-local_f2b0"), None);
+    }
+    #[test]
+    fn finds_the_sender_regardless_of_case() {
+        let apps = [(r"C:\Apps\limusic.exe", "limusic"), ("Example.App", "Example"), ("Example.App.Child", "Example Child")];
+        assert_eq!(sender("Example.App", "Other", &apps), "Example.App");
+        assert_eq!(sender("Example.App.Sub", "Other", &apps), "Example.App");
+        assert_eq!(sender("Example.App.Child.Sub", "Other", &apps), "Example.App.Child");
+        assert_eq!(sender("com.limusic.native", "Limusic", &apps), r"C:\Apps\limusic.exe");
+        assert_eq!(sender("com.limusic.native", "", &apps), "com.limusic.native");
+        assert_eq!(sender("com.unknown.app", "Unknown", &apps), "com.unknown.app");
     }
     #[test]
     fn leaves_the_rest_alone() {
